@@ -99,6 +99,87 @@ def analyze_disclosures(disc_list):
     impact = max(-1.5, min(1.5, impact))
     return enriched_disc, impact
 
+# 수급 점수: 5일 순매수 금액을 20일 평균 거래대금으로 나눈 '수급 강도'로 평가한다.
+# (11/27 후보 60종목 실측: |강도| 중앙값 약 0.25, 상위 10% 약 0.8~0.9 → 0.8에서 만점)
+FLOW_FULL_RATIO = 0.8
+FLOW_MAX_PER_INVESTOR = 1.0   # 외국인 ±1.0, 기관 ±1.0 → 수급 합계 ±2.0
+
+def calc_flow_adj(c):
+    """수급 보정 점수와 강도(외국인, 기관)를 반환한다. 금액 데이터가 없으면 구 방식(순매수 방향)으로 폴백."""
+    avg_tv = float(c.get('avg_trading_value_20d', 0) or 0)
+    f_amt = c.get('foreign_5d_amount')
+    i_amt = c.get('inst_5d_amount')
+    if avg_tv > 0 and f_amt is not None and i_amt is not None:
+        f_ratio = float(f_amt) / avg_tv
+        i_ratio = float(i_amt) / avg_tv
+        def part(r):
+            return max(-1.0, min(1.0, r / FLOW_FULL_RATIO)) * FLOW_MAX_PER_INVESTOR
+        return round(part(f_ratio) + part(i_ratio), 3), round(f_ratio, 4), round(i_ratio, 4)
+
+    # 폴백: 구형 컨텍스트 파일(금액 미수집) — 순매수 방향만 반영
+    foreign_5d = float(c.get('foreign_5d_net', 0) or 0)
+    inst_5d = float(c.get('inst_5d_net', 0) or 0)
+    if foreign_5d > 0 and inst_5d > 0:
+        adj = 2.0
+    elif foreign_5d > 0 or inst_5d > 0:
+        adj = 0.6
+    elif foreign_5d < 0 and inst_5d < 0:
+        adj = -1.5
+    else:
+        adj = 0.0
+    return adj, None, None
+
+HISTORY_COLUMNS = [
+    ('run_date', 'TEXT', 'VARCHAR(10)'), ('run_at', 'TEXT', 'VARCHAR(20)'), ('data_date', 'TEXT', 'VARCHAR(50)'),
+    ('rec_type', 'TEXT', 'VARCHAR(20)'), ('code', 'TEXT', 'VARCHAR(20)'), ('name', 'TEXT', 'VARCHAR(255)'),
+    ('sector', 'TEXT', 'VARCHAR(255)'), ('base_rank', 'INTEGER', 'INT'), ('final_rank', 'INTEGER', 'INT'),
+    ('selected', 'INTEGER', 'INT'), ('excluded_reason', 'TEXT', 'VARCHAR(255)'),
+    ('price_at_pick', 'REAL', 'DOUBLE'), ('base_score', 'REAL', 'DOUBLE'), ('news_adj', 'REAL', 'DOUBLE'),
+    ('disc_adj', 'REAL', 'DOUBLE'), ('trend_adj', 'REAL', 'DOUBLE'), ('flow_adj', 'REAL', 'DOUBLE'),
+    ('final_score', 'REAL', 'DOUBLE'), ('foreign_flow_ratio', 'REAL', 'DOUBLE'), ('inst_flow_ratio', 'REAL', 'DOUBLE'),
+    ('ma5_diff', 'REAL', 'DOUBLE'), ('ma20_diff', 'REAL', 'DOUBLE'),
+]
+
+def build_history_rows(candidates, scored, excluded, run_date, run_at):
+    """후보 60종목 전체(선정·탈락·제외)를 기록용 행으로 만든다. 이후 실제 수익률과 대조해 가중치를 검증하기 위함."""
+    rows = []
+    for mkt in ('kospi', 'kosdaq'):
+        pool = sorted([c for c in candidates if c['rec_type'] == mkt], key=lambda x: -float(x.get('score', 0) or 0))
+        base_rank = {c['code']: i + 1 for i, c in enumerate(pool)}
+        ranked = sorted([s for s in scored if s['rec_type'] == mkt], key=lambda x: -x['final_score'])
+        final_rank = {s['code']: i + 1 for i, s in enumerate(ranked)}
+        for c in pool:
+            s = next((x for x in ranked if x['code'] == c['code']), None)
+            fr = final_rank.get(c['code'])
+            rows.append({
+                'run_date': run_date, 'run_at': run_at, 'data_date': c.get('data_date'),
+                'rec_type': mkt, 'code': c['code'], 'name': c['name'], 'sector': c.get('sector'),
+                'base_rank': base_rank[c['code']], 'final_rank': fr,
+                'selected': 1 if (fr is not None and fr <= 10) else 0,
+                'excluded_reason': excluded.get(c['code']),
+                'price_at_pick': c.get('current_price'),
+                'base_score': round(float(c.get('score', 0) or 0), 3),
+                'news_adj': s['news_adj'] if s else None, 'disc_adj': s['disc_adj'] if s else None,
+                'trend_adj': s['trend_adj'] if s else None, 'flow_adj': s['flow_adj'] if s else None,
+                'final_score': round(s['final_score'], 3) if s else None,
+                'foreign_flow_ratio': s['foreign_flow_ratio'] if s else None,
+                'inst_flow_ratio': s['inst_flow_ratio'] if s else None,
+                'ma5_diff': c.get('ma5_diff'), 'ma20_diff': c.get('ma20_diff'),
+            })
+    return rows
+
+def save_history(cursor, rows, run_date, mysql=False):
+    """tr_audit_recommendation_history에 저장. 같은 날 재실행 시 그날 기록만 교체한다."""
+    ph = '%s' if mysql else '?'
+    col_defs = ', '.join(f"{n} {(my if mysql else lite)}" for n, lite, my in HISTORY_COLUMNS)
+    pk = 'id INT AUTO_INCREMENT PRIMARY KEY' if mysql else 'id INTEGER PRIMARY KEY AUTOINCREMENT'
+    cursor.execute(f"CREATE TABLE IF NOT EXISTS tr_audit_recommendation_history ({pk}, {col_defs})")
+    cursor.execute(f"DELETE FROM tr_audit_recommendation_history WHERE run_date = {ph}", (run_date,))
+    names = [n for n, _, _ in HISTORY_COLUMNS]
+    sql = f"INSERT INTO tr_audit_recommendation_history ({', '.join(names)}) VALUES ({', '.join([ph] * len(names))})"
+    for r in rows:
+        cursor.execute(sql, tuple(r[n] for n in names))
+
 def main():
     print("[*] Starting Step 3 & 4 Qualitative Re-ranking...")
     results_dir = TRADE_DIR / 'results'
@@ -113,6 +194,8 @@ def main():
         
     kospi_list = []
     kosdaq_list = []
+    scored = []      # 이력 기록용: 점수 산정된 후보의 보정 항목별 점수
+    excluded = {}    # 이력 기록용: 하드 필터로 제외된 후보 {code: 사유}
 
     for c in candidates:
         name = c['name']
@@ -128,6 +211,7 @@ def main():
                 break
         if has_critical_risk:
             print(f"  [제외] {name}({code}): 중대 공시 리스크 감지")
+            excluded[code] = '중대 공시 리스크'
             continue
 
         # 뉴스 및 공시 감성 분석
@@ -137,8 +221,6 @@ def main():
         # 추세(5일선/20일선 이격도) 및 5일 외국인/기관 수급 보정 (최대 ±3.0점)
         ma5_diff = float(c.get('ma5_diff', 0.0) or 0.0)
         ma20_diff = float(c.get('ma20_diff', 0.0) or 0.0)
-        foreign_5d = float(c.get('foreign_5d_net', 0) or 0)
-        inst_5d = float(c.get('inst_5d_net', 0) or 0)
 
         trend_adj = 0.0
         if ma20_diff > 25.0:
@@ -148,19 +230,21 @@ def main():
         elif ma5_diff < -3.0 and ma20_diff < -5.0:
             trend_adj = -1.0  # 단기·중기 역배열 하락 추세
 
-        flow_adj = 0.0
-        if foreign_5d > 0 and inst_5d > 0:
-            flow_adj = 2.0    # 외인·기관 쌍끌이 순매수
-        elif foreign_5d > 0 or inst_5d > 0:
-            flow_adj = 0.6    # 단독 순매수
-        elif foreign_5d < 0 and inst_5d < 0:
-            flow_adj = -1.5   # 외인·기관 동반 순매도
+        # 수급: 5일 순매수 금액 ÷ 20일 평균 거래대금 (외국인·기관 각 ±1.0, 강도 0.8에서 만점)
+        flow_adj, f_ratio, i_ratio = calc_flow_adj(c)
 
         trend_flow_adj = max(-3.0, min(3.0, trend_adj + flow_adj))
 
         # 최종 점수 계산: 1단계 정량점수 + 뉴스(±1.5) + 공시(±1.5) + 추세·수급(±3.0)
         step1_score = c['score']
-        final_score = step1_score + ((news_score - 50.0) * 0.03) + disc_impact + trend_flow_adj
+        news_adj = (news_score - 50.0) * 0.03
+        final_score = step1_score + news_adj + disc_impact + trend_flow_adj
+        scored.append({
+            'code': code, 'rec_type': rec_type, 'final_score': round(final_score, 2),
+            'news_adj': round(news_adj, 3), 'disc_adj': round(disc_impact, 3),
+            'trend_adj': trend_adj, 'flow_adj': flow_adj,
+            'foreign_flow_ratio': f_ratio, 'inst_flow_ratio': i_ratio,
+        })
 
         opinion = "적극매수" if final_score >= 80 else ("매수" if final_score >= 60 else "보유")
         kor_type = {'kospi': '코스피', 'kosdaq': '코스닥'}.get(rec_type, rec_type)
@@ -277,9 +361,13 @@ def main():
             r['operating_growth'], r['revenue_growth'], r['pbr'], r['op_profit'],
             r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score']
         ))
+    run_dt = datetime.now()
+    run_date = run_dt.strftime('%Y-%m-%d')
+    history_rows = build_history_rows(candidates, scored, excluded, run_date, now_str)
+    save_history(cursor, history_rows, run_date)
     conn.commit()
     conn.close()
-    print("[+] DB Load Successful!")
+    print(f"[+] DB Load Successful! (선정 이력 {len(history_rows)}건 → tr_audit_recommendation_history, {run_date})")
 
     # 3. MySQL DB 적재 (설정되어 있을 경우)
     from dotenv import load_dotenv
@@ -320,6 +408,7 @@ def main():
                     r['operating_growth'], r['revenue_growth'], r['pbr'], r['op_profit'],
                     r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score']
                 ))
+            save_history(m_cursor, history_rows, run_date, mysql=True)
             m_conn.commit()
             m_conn.close()
             print("[+] MySQL DB Load Successful!")

@@ -1926,9 +1926,58 @@ def get_analyst_target_prices():
         return jsonify({'error': str(e)}), 500
 
 watchlist_entry_cache = {}
+_sector_map_cache = {'key': None, 'map': {}}
+
+def get_sector_map():
+    """[김정음] 최신 원본 엑셀(results/kospi,kosdaq_all_*.xlsx)의 업종 컬럼으로 {종목코드: 업종} 맵을 만든다. 파일이 바뀔 때만 다시 읽는다."""
+    try:
+        files = sorted((Path(__file__).resolve().parent / 'results').glob('kospi,kosdaq_all_*.xlsx'), key=lambda f: f.stem, reverse=True)
+        if not files:
+            return {}
+        src = files[0]
+        key = (str(src), src.stat().st_mtime)
+        if _sector_map_cache['key'] != key:
+            import pandas as pd
+            df = pd.read_excel(src, usecols=['종목코드', '업종'], dtype={'종목코드': str})
+            _sector_map_cache['map'] = {
+                str(c).strip().zfill(6): str(sec).strip()
+                for c, sec in zip(df['종목코드'], df['업종']) if str(sec).strip() not in ('', 'nan')
+            }
+            _sector_map_cache['key'] = key
+        return _sector_map_cache['map']
+    except Exception as e:
+        print(f"Error loading sector map: {e}")
+        return _sector_map_cache.get('map', {})
+
+def get_flow_intensity(ticker, headers):
+    """[김도희] 5일 순매수 금액 ÷ 20일 평균 거래대금 (외국인, 기관). 공략주 파이프라인 수급 강도와 같은 계산."""
+    try:
+        res = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/trend?pageSize=20&page=1", headers=headers, timeout=5)
+        items = res.json() if res.status_code == 200 else []
+        if not isinstance(items, list) or not items:
+            return None, None
+        def num(v):
+            raw = re.sub(r'[^0-9\-]', '', str(v or '0'))
+            return int(raw) if raw not in ('', '-') else 0
+        tv, f_amt, i_amt = [], 0, 0
+        for idx, it in enumerate(items[:20]):
+            close, vol = num(it.get('closePrice')), num(it.get('accumulatedTradingVolume'))
+            if close > 0 and vol > 0:
+                tv.append(close * vol)
+            if idx < 5:
+                f_amt += num(it.get('foreignerPureBuyQuant')) * close
+                i_amt += num(it.get('organPureBuyQuant')) * close
+        avg_tv = sum(tv) / len(tv) if tv else 0
+        if avg_tv <= 0:
+            return None, None
+        return round(f_amt / avg_tv, 2), round(i_amt / avg_tv, 2)
+    except Exception:
+        return None, None
 
 def get_entry_zones(ticker, force=False):
-    """[김도희] 네이버 모바일 일봉 20거래일 API 기반 1차(MA5)·2차(MA20) 진입 구간 계산."""
+    """[김도희] 네이버 모바일 일봉 API 기반 1·2차 진입 구간 계산.
+    1차 = MA5·MA20 중 낮은 금액, 2차 = 높은 금액 (상승 추세면 1차 MA20·2차 MA5, 하락 추세면 반대).
+    추세(MA5 vs MA20)와 최근 5거래일 내 골든/데드크로스 발생 여부도 함께 반환한다."""
     entry = watchlist_entry_cache.get(ticker)
     if not force and entry and time.time() - entry['ts'] < 600:
         return entry['data']
@@ -1946,11 +1995,18 @@ def get_entry_zones(ticker, force=False):
         'entry2_diff_pct': 0.0,
         'status': 'unknown',
         'status_label': '-',
+        'trend': 'unknown',          # uptrend(5일선 > 20일선) / downtrend(5일선 < 20일선)
+        'cross': None,               # golden / dead / None (최근 5거래일 내 교차)
+        'cross_days_ago': None,      # 0 = 오늘(최근 거래일) 교차
+        'entry1_ma': '',             # 'MA5' 또는 'MA20'
+        'entry2_ma': '',
+        'foreign_flow_ratio': None,  # 5일 순매수 금액 ÷ 20일 평균 거래대금
+        'inst_flow_ratio': None,
         'updated_at': datetime.now().strftime('%H:%M')
     }
     try:
         headers = {'User-Agent': 'Mozilla/5.0'}
-        url = f"https://m.stock.naver.com/api/stock/{ticker}/price?pageSize=20&page=1"
+        url = f"https://m.stock.naver.com/api/stock/{ticker}/price?pageSize=25&page=1"
         res = requests.get(url, headers=headers, timeout=5)
         if res.status_code == 200:
             items = res.json()
@@ -1976,8 +2032,27 @@ def get_entry_zones(ticker, force=False):
                         pass
 
                     ma5 = int(round(sum(prices[:5]) / min(5, len(prices))))
-                    ma20 = int(round(sum(prices[:20]) / len(prices)))
+                    ma20 = int(round(sum(prices[:20]) / min(20, len(prices))))
+                    f_flow, i_flow = get_flow_intensity(ticker, headers)
                     regime = 'reversal' if ma5 < ma20 else 'uptrend'
+
+                    # 최근 5거래일 내 골든/데드크로스: i일 전 MA5-MA20 부호가 그 전날과 바뀐 가장 최근 시점
+                    cross, cross_days_ago = None, None
+                    def _gap(i):
+                        w5, w20 = prices[i:i + 5], prices[i:i + 20]
+                        if len(w20) < 20:
+                            return None
+                        return sum(w5) / 5 - sum(w20) / 20
+                    for i in range(5):
+                        g_now, g_prev = _gap(i), _gap(i + 1)
+                        if g_now is None or g_prev is None:
+                            break
+                        if g_prev <= 0 < g_now:
+                            cross, cross_days_ago = 'golden', i
+                            break
+                        if g_prev >= 0 > g_now:
+                            cross, cross_days_ago = 'dead', i
+                            break
 
                     # 항상 낮은 금액을 1차 구간, 높은 금액을 2차 구간으로 정렬
                     if ma5 <= ma20:
@@ -2015,6 +2090,13 @@ def get_entry_zones(ticker, force=False):
                         'entry2_diff_pct': e2_diff,
                         'status': st,
                         'status_label': st_lbl,
+                        'trend': 'downtrend' if ma5 < ma20 else 'uptrend',
+                        'cross': cross,
+                        'cross_days_ago': cross_days_ago,
+                        'entry1_ma': 'MA5' if e1_price == ma5 else 'MA20',
+                        'entry2_ma': 'MA20' if e1_price == ma5 else 'MA5',
+                        'foreign_flow_ratio': f_flow,
+                        'inst_flow_ratio': i_flow,
                         'updated_at': datetime.now().strftime('%H:%M')
                     })
                     watchlist_entry_cache[ticker] = {'data': result, 'ts': time.time()}
@@ -2038,6 +2120,22 @@ def get_watchlist_entry_zones():
                     results[code] = future.result()
                 except Exception:
                     results[code] = {'current_price': 0, 'entry1_price': 0, 'entry2_price': 0, 'status': 'unknown', 'status_label': '-'}
+
+        # 업종·종목명 부가 (캐시 원본은 건드리지 않도록 복사본에 추가)
+        sector_map = get_sector_map()
+        names = {}
+        try:
+            conn = _new_db_conn()
+            cur = conn.cursor()
+            cur.execute("SELECT code, name FROM tr_my_stocks")
+            names = {dict(r)['code']: dict(r)['name'] for r in cur.fetchall()}
+            conn.close()
+        except Exception:
+            pass
+        for code in list(results.keys()):
+            results[code] = dict(results[code])
+            results[code]['sector'] = sector_map.get(code) or '기타·ETF'
+            results[code]['name'] = names.get(code, code)
         return jsonify({
             'zones': results,
             'updated_at': datetime.now().strftime('%H:%M:%S')

@@ -1486,6 +1486,7 @@
                         🔄 1·2차 구간 새로고침
                     </button>
                 </div>
+                <div id="rtWatchlistSummary" style="margin: 0 0 16px;"></div>
                 <div id="realtimeGridWatchlist" class="realtime-stock-grid">
                 </div>
             </div>
@@ -3905,6 +3906,7 @@
                             refreshWatchlistEntryZones(false);
                         } else {
                             renderEntryZonesToDom(rtWatchlistCodes);
+                            renderWatchlistSummary(rtWatchlistCodes);
                         }
                     }
 
@@ -4025,6 +4027,69 @@
                 });
         }
 
+        // [유병욱] 수급 강도 = 5일 순매수 금액 ÷ 20일 평균 거래대금 (±0.8 이상이면 강한 매수/매도)
+        function fmtFlowRow(z) {
+            if (z.foreign_flow_ratio === null || z.foreign_flow_ratio === undefined) return '';
+            const one = (label, r) => {
+                const c = r >= 0.8 ? '#f87171' : (r > 0 ? '#fca5a5' : (r <= -0.8 ? '#60a5fa' : (r < 0 ? '#93c5fd' : '#94a3b8')));
+                return `<span style="color:${c}; font-weight:800;">${label} ${r > 0 ? '+' : ''}${Number(r).toFixed(2)}</span>`;
+            };
+            return `
+                <div title="5일 순매수 금액 ÷ 20일 평균 거래대금. +0.8 이상이면 평소 하루 거래대금의 80% 넘게 순매수한 강한 매수" style="display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-top: 4px; margin-top: 2px; border-top: 1px dashed rgba(148, 163, 184, 0.2);">
+                    <span style="color: #94a3b8; font-weight: 600;">5일 수급 강도</span>
+                    <span style="font-family: 'Outfit', sans-serif;">${one('외', z.foreign_flow_ratio)} <span style="color:#475569;">·</span> ${one('기', z.inst_flow_ratio)}</span>
+                </div>`;
+        }
+
+        // [김미수·유병욱] 관심 리스트 신호별 묶음 요약 + 업종 쏠림 경고 (관심 리스트 종목만 대상)
+        function renderWatchlistSummary(codes) {
+            const box = document.getElementById('rtWatchlistSummary');
+            if (!box) return;
+            const zs = (codes || []).map(c => ({ code: c, z: (window.watchlistEntryZones || {})[c] })).filter(x => x.z && x.z.current_price);
+            if (zs.length === 0) { box.innerHTML = ''; return; }
+
+            const groups = [
+                { key: 'buy',  title: '🟢 매수 구간',        desc: '1차·2차 구간 또는 2차 돌파', color: '#34d399', bg: 'rgba(16, 185, 129, 0.10)', test: z => ['entry1', 'entry2', 'breakout'].includes(z.status) },
+                { key: 'over', title: '⏸️ 이격 관망',        desc: '이미 많이 올라 눌림 대기',   color: '#f87171', bg: 'rgba(248, 113, 113, 0.08)', test: z => z.status === 'over' },
+                { key: 'up',   title: '⏳ 상승 추세 관망',   desc: '상승 추세, 1·2차 사이',      color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.08)', test: z => z.status === 'wait' && z.trend === 'uptrend' },
+                { key: 'down', title: '📉 하락 추세 관망',   desc: '하락 추세, 반등 신호 없음',  color: '#60a5fa', bg: 'rgba(96, 165, 250, 0.08)', test: z => z.status === 'wait' && z.trend !== 'uptrend' }
+            ];
+            const chip = ({ code, z }) => {
+                let cross = '';
+                if (z.cross === 'golden') cross = ` <span title="최근 5거래일 내 골든크로스" style="color:#fbbf24;">✨${z.cross_days_ago === 0 ? '오늘' : z.cross_days_ago + '일전'}</span>`;
+                if (z.cross === 'dead') cross = ` <span title="최근 5거래일 내 데드크로스" style="color:#94a3b8;">☠️${z.cross_days_ago === 0 ? '오늘' : z.cross_days_ago + '일전'}</span>`;
+                return `<span onclick="(function(){const el=document.getElementById('rt-wl-zones-${code}'); if(el) el.scrollIntoView({behavior:'smooth', block:'center'});})()"
+                    style="cursor:pointer; display:inline-flex; align-items:center; gap:3px; padding:4px 10px; border-radius:999px; background:rgba(15,23,42,0.55); border:1px solid rgba(255,255,255,0.08); font-size:12px; font-weight:700; color:#e2e8f0;">${z.name || code}${cross}</span>`;
+            };
+            const rows = groups.map(g => {
+                const items = zs.filter(x => g.test(x.z));
+                if (items.length === 0) return '';
+                return `
+                    <div style="display:flex; gap:12px; align-items:flex-start; padding:10px 12px; border-radius:12px; background:${g.bg};">
+                        <div style="min-width:130px;">
+                            <div style="font-size:13px; font-weight:800; color:${g.color};">${g.title} <span style="color:#94a3b8; font-weight:700;">${items.length}</span></div>
+                            <div style="font-size:10px; color:#64748b; margin-top:2px;">${g.desc}</div>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:6px;">${items.map(chip).join('')}</div>
+                    </div>`;
+            }).join('');
+
+            // 업종 쏠림: 한 업종이 3종목 이상이면서 40% 이상
+            const counts = {};
+            zs.forEach(({ z }) => { if (z.sector && z.sector !== '기타·ETF') counts[z.sector] = (counts[z.sector] || 0) + 1; });
+            const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+            const warn = (top && top[1] >= 3 && top[1] / zs.length >= 0.4)
+                ? `<div style="padding:8px 12px; border-radius:12px; background:rgba(251, 146, 60, 0.10); border:1px solid rgba(251, 146, 60, 0.3); color:#fdba74; font-size:12px; font-weight:700;">⚠️ 업종 쏠림: '${top[0]}' ${top[1]}/${zs.length}종목 — 같은 업종은 함께 움직이는 경우가 많습니다.</div>`
+                : '';
+
+            box.innerHTML = `
+                <div style="display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:16px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07);">
+                    <div style="font-size:12px; color:#94a3b8; font-weight:700;">📋 관심 리스트 신호 요약 <span style="font-weight:600; color:#64748b;">(5일·20일선 기준 참고 지표, 종목을 누르면 카드로 이동)</span></div>
+                    ${rows}
+                    ${warn}
+                </div>`;
+        }
+
         function renderEntryZonesToDom(codes) {
             const statusPalette = {
                 entry1:   { bg: 'rgba(16, 185, 129, 0.18)', color: '#34d399', border: 'rgba(16, 185, 129, 0.4)' },
@@ -4098,19 +4163,32 @@
                 }
                 if (znEl) {
                     const e2Color = z.regime === 'reversal' ? '#a5b4fc' : '#38bdf8';
+                    const maName = (m) => m === 'MA5' ? '5일선' : (m === 'MA20' ? '20일선' : '');
+                    const trendHtml = z.trend === 'uptrend'
+                        ? '<span style="color:#f87171; font-weight:800;">📈 상승 추세</span>'
+                        : (z.trend === 'downtrend' ? '<span style="color:#60a5fa; font-weight:800;">📉 하락 추세</span>' : '');
+                    let crossHtml = '';
+                    if (z.cross) {
+                        const when = z.cross_days_ago === 0 ? '오늘' : `${z.cross_days_ago}일 전`;
+                        crossHtml = z.cross === 'golden'
+                            ? `<span title="5일선이 20일선을 아래에서 위로 돌파 (최근 5거래일 내)" style="color:#fbbf24; font-weight:800;">✨ 골든크로스 <span style="font-size:10px; color:#94a3b8; font-weight:600;">(${when})</span></span>`
+                            : `<span title="5일선이 20일선을 위에서 아래로 이탈 (최근 5거래일 내)" style="color:#94a3b8; font-weight:800;">☠️ 데드크로스 <span style="font-size:10px; color:#64748b; font-weight:600;">(${when})</span></span>`;
+                    }
                     znEl.innerHTML = `
+                        ${trendHtml ? `<div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-bottom: 4px; margin-bottom: 2px; border-bottom: 1px dashed rgba(148, 163, 184, 0.2);">${trendHtml}${crossHtml}</div>` : ''}
                         <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
-                            <span style="color: #94a3b8; font-weight: 600;">${z.entry1_label}</span>
+                            <span style="color: #94a3b8; font-weight: 600;">${z.entry1_label}${maName(z.entry1_ma) ? ` <span style="font-size: 10px; color: #64748b;">(${maName(z.entry1_ma)})</span>` : ''}</span>
                             <span style="color: #34d399; font-weight: 800; font-family: 'Outfit', sans-serif;">
                                 ${z.entry1_price.toLocaleString()}원 <span style="font-size: 10px; color: #64748b; font-weight: 600;">(${fmtDiff(z.entry1_diff_pct)})</span>
                             </span>
                         </div>
                         <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
-                            <span style="color: #94a3b8; font-weight: 600;">${z.entry2_label}</span>
+                            <span style="color: #94a3b8; font-weight: 600;">${z.entry2_label}${maName(z.entry2_ma) ? ` <span style="font-size: 10px; color: #64748b;">(${maName(z.entry2_ma)})</span>` : ''}</span>
                             <span style="color: ${e2Color}; font-weight: 800; font-family: 'Outfit', sans-serif;">
                                 ${z.entry2_price.toLocaleString()}원 <span style="font-size: 10px; color: #64748b; font-weight: 600;">(${fmtDiff(z.entry2_diff_pct)})</span>
                             </span>
                         </div>
+                        ${fmtFlowRow(z)}
                     `;
                 }
             });
@@ -4144,6 +4222,7 @@
                         if (zones[code]) window.watchlistEntryZones[code] = zones[code];
                     });
                     renderEntryZonesToDom(codes);
+                    renderWatchlistSummary(codes);
 
                     const tsEl = document.getElementById('rtWatchlistZonesUpdatedAt');
                     if (tsEl && data.updated_at) tsEl.textContent = `최근 갱신 ${data.updated_at}`;

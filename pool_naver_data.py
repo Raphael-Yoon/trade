@@ -712,6 +712,9 @@ def get_extra_stock_data(ticker, name, headers, data):
         'foreign_20d_net': 0,
         'inst_5d_net': 0,
         'inst_20d_net': 0,
+        'foreign_5d_amount': 0,
+        'inst_5d_amount': 0,
+        'avg_trading_value_20d': 0,
         'news': [],
         'ma5': 0,
         'ma20': 0,
@@ -732,6 +735,8 @@ def get_extra_stock_data(ticker, name, headers, data):
                     f_5d, f_20d, i_5d, i_20d = 0, 0, 0, 0
                     f_5d_weighted, i_5d_weighted = 0.0, 0.0
                     f_today, i_today = 0, 0
+                    f_5d_amt, i_5d_amt = 0, 0   # 5일 순매수 금액(원) = Σ 순매수 수량 × 당일 종가
+                    tv_list = []                # 일별 거래대금(원) = 거래량 × 종가
                     weights = [0.45, 0.25, 0.15, 0.10, 0.05]
                     for idx, item in enumerate(t_items[:20]):
                         try:
@@ -742,12 +747,24 @@ def get_extra_stock_data(ticker, name, headers, data):
                         except Exception:
                             continue
 
+                        try:
+                            close_raw = re.sub(r'[^0-9]', '', str(item.get('closePrice', '0') or '0'))
+                            vol_raw = re.sub(r'[^0-9]', '', str(item.get('accumulatedTradingVolume', '0') or '0'))
+                            close_val = int(close_raw) if close_raw else 0
+                            vol_val = int(vol_raw) if vol_raw else 0
+                        except Exception:
+                            close_val, vol_val = 0, 0
+                        if close_val > 0 and vol_val > 0:
+                            tv_list.append(close_val * vol_val)
+
                         if idx == 0:
                             f_today = f_val
                             i_today = i_val
                         if idx < 5:
                             f_5d += f_val
                             i_5d += i_val
+                            f_5d_amt += f_val * close_val
+                            i_5d_amt += i_val * close_val
                             if idx < len(weights):
                                 f_5d_weighted += f_val * weights[idx]
                                 i_5d_weighted += i_val * weights[idx]
@@ -762,6 +779,9 @@ def get_extra_stock_data(ticker, name, headers, data):
                     extra['inst_5d_weighted'] = round(i_5d_weighted, 2)
                     extra['foreign_today_net'] = f_today
                     extra['inst_today_net'] = i_today
+                    extra['foreign_5d_amount'] = f_5d_amt
+                    extra['inst_5d_amount'] = i_5d_amt
+                    extra['avg_trading_value_20d'] = int(sum(tv_list) / len(tv_list)) if tv_list else 0
         except Exception:
             pass
 
