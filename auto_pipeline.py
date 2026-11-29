@@ -7,6 +7,8 @@
   1) 시가총액·PBR·PER 실시간 보정 (calibrate_market_cap.py)
   2) 통합 파이프라인 (run_pipeline.py) — 화면 TOP 20 갱신 + 선정 이력(tr_audit_recommendation_history) 적재
   3) 한 줄 요약 적재 (enrich_recommendations.py)
+- 뉴스·공시는 키워드 점수만 사용 (AI API 미사용). AI 분석은 대화 선정 때만 수행
+- 그날 대화 선정(AI) 결과가 이미 있으면 화면은 유지하고 키워드 점수 이력만 기록
 - 원본 엑셀은 results/ 내 최신 kospi,kosdaq_all_*.xlsx 자동 선택
 - 휴장일(공휴일 등)은 네이버 수급 API의 최근 거래일이 오늘이 아니면 건너뜀
 사용법: python auto_pipeline.py [--force]   (--force: 휴장일 검사 생략)
@@ -66,6 +68,19 @@ def is_trading_day(today):
         return None, str(e)
 
 
+def ai_selected_today(today):
+    """오늘 대화로 AI 선정(score_source='ai')을 이미 했는지 확인. 했다면 화면 결과를 덮어쓰지 않는다."""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(TRADE_DIR / 'trade.db')
+        row = conn.execute("SELECT COUNT(*) FROM tr_audit_recommendation_history WHERE run_date = ? AND score_source = 'ai'",
+                           (today.strftime('%Y-%m-%d'),)).fetchone()
+        conn.close()
+        return bool(row and row[0] > 0)
+    except Exception:
+        return False
+
+
 def run_step(label, args):
     log(f"{label} 시작")
     res = subprocess.run([PY, *[str(a) for a in args]], cwd=TRADE_DIR)
@@ -103,8 +118,14 @@ def main():
     log(f"원본 엑셀: {src.name}" + (f" (주의: {age_days}일 경과)" if age_days >= 30 else ''))
 
     run_step('[1/3] 시가총액·PBR·PER 실시간 보정', [TRADE_DIR / 'calibrate_market_cap.py', '--source_file', src])
-    run_step('[2/3] 공략주 파이프라인', [TRADE_DIR / 'run_pipeline.py', '--source_file', src])
-    run_step('[3/3] 한 줄 요약 적재', [TRADE_DIR / 'enrich_recommendations.py'])
+    if ai_selected_today(datetime.now()):
+        # 오늘 대화 선정(AI) 결과가 화면에 있으므로 키워드 집계는 이력만 남긴다
+        log('오늘 대화 선정(AI) 결과가 있어 화면은 유지하고 키워드 점수 이력만 기록합니다.')
+        run_step('[2/3] 공략주 파이프라인 (이력만)', [TRADE_DIR / 'run_pipeline.py', '--source_file', src, '--history_only'])
+        log('[3/3] 한 줄 요약 적재 생략 (화면 유지)')
+    else:
+        run_step('[2/3] 공략주 파이프라인', [TRADE_DIR / 'run_pipeline.py', '--source_file', src])
+        run_step('[3/3] 한 줄 요약 적재', [TRADE_DIR / 'enrich_recommendations.py'])
     log('=== 자동 실행 완료 ===')
 
 

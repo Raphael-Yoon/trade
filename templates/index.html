@@ -6750,9 +6750,27 @@
             ])
             .then(([poolData, watchlistData]) => {
                 currentPoolStocks = poolData.stocks || [];
-                const rankedBy = poolData.ranked_by === 'ai' ? '🤖 AI 랭킹 기준' : '📊 재무점수 기준';
+                // [유병욱] 선정 방식 배지: 대화 선정(AI 뉴스·공시 분석) / 자동 집계(키워드)
                 const el = document.getElementById('poolRankedBy');
-                if (el) el.textContent = rankedBy;
+                if (el) {
+                    const sel = poolData.selection || {};
+                    const at = sel.selected_at ? String(sel.selected_at).replace('T', ' ').substring(5, 16) : '';
+                    let label = '', color = '#64748b', bg = 'transparent', border = 'transparent', tip = '';
+                    if (sel.source === 'ai') {
+                        label = `🤖 AI 대화 선정${at ? ' · ' + at : ''}${sel.fallback_count ? ` (키워드 대체 ${sel.fallback_count})` : ''}`;
+                        color = '#c4b5fd'; bg = 'rgba(139, 92, 246, 0.15)'; border = 'rgba(139, 92, 246, 0.45)';
+                        tip = '뉴스·공시를 AI가 대화에서 직접 읽고 점수화한 결과입니다. 재무·추세·수급은 코드 계산.';
+                    } else if (sel.source === 'keyword') {
+                        label = `⚙️ 자동 집계 (키워드)${at ? ' · ' + at : ''}`;
+                        color = '#94a3b8'; bg = 'rgba(148, 163, 184, 0.10)'; border = 'rgba(148, 163, 184, 0.35)';
+                        tip = '평일 20:30 자동 집계 결과입니다. 뉴스·공시는 키워드 점수(AI 미사용).';
+                    } else {
+                        label = '📊 재무점수 기준';
+                    }
+                    el.textContent = label;
+                    el.title = tip;
+                    el.style.cssText = `align-self: center; font-size: 12px; font-weight: 700; color: ${color}; background: ${bg}; border: 1px solid ${border}; padding: 6px 12px; border-radius: 999px;`;
+                }
 
                 currentWatchlistCodes = new Set((watchlistData || []).map(w => w.code));
                 
@@ -6848,6 +6866,7 @@
                                 <span style="font-size:22px;font-weight:900;color:white;font-family:'Outfit',sans-serif;">${s.name}</span>
                                 <span style="font-size:11px;color:#64748b;">${s.code}</span>
                                 <span style="font-size:11px;color:#94a3b8;background:rgba(255,255,255,0.05);padding:2px 8px;border-radius:20px;">${s.sector||''}</span>
+                                ${s.score_source === 'ai-kw' ? `<span title="대화 선정 중 이 종목은 AI 점수가 없어 뉴스·공시를 키워드 점수로 대체했습니다" style="font-size:10px;color:#fbbf24;background:rgba(251,191,36,0.12);padding:2px 8px;border-radius:20px;">⚙️ 키워드 대체</span>` : ''}
                             </div>
                             ${oneLiner ? `
                             <div style="padding:10px 14px;background:${calloutBg};border-left:4px solid ${calloutBorder};border-radius:0 12px 12px 0;font-size:12.5px;color:#cbd5e1;line-height:1.5;font-weight:600;">

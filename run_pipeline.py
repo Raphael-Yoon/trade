@@ -29,6 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description="내일의 공략주 KOSPI/KOSDAQ 2대 시장 트랙 통합 분석 파이프라인 마스터 실행기")
     parser.add_argument('--source_file', type=str, required=False, help="1차 선별 대상 엑셀 파일 경로 (예: results/kospi,kosdaq_all_xxx.xlsx)")
     parser.add_argument('--id', type=str, required=False, help="Google Drive Spreadsheet ID")
+    parser.add_argument('--history_only', action='store_true', help="화면용 결과는 유지하고 선정 이력만 기록")
     args = parser.parse_args()
 
     if not args.source_file and not args.id:
@@ -68,7 +69,7 @@ def main():
 
     # 3단계 & 4단계: 정성 분석 점수화 및 SQLite/MySQL DB & JSON 배포 적재
     print("\n[Step 3 & 4] 뉴스 심리·공시 가감점·추세/수급 보정 결합 후 KOSPI/KOSDAQ 각 TOP 10(총 20선) 선발·적재 진행...")
-    run_script([VENV_PYTHON, PROJECT_ROOT / 'process_final_recommendations.py'])
+    run_script([VENV_PYTHON, PROJECT_ROOT / 'process_final_recommendations.py'] + (['--history_only'] if args.history_only else []))
 
     print("\n====================================================================")
     print("      🎉 전체 파이프라인 분석 및 DB/JSON 배포 파일 생성 완료!")

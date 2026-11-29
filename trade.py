@@ -1200,6 +1200,10 @@ def migrate_targets():
                 cursor.execute(f"ALTER TABLE tr_audit_recommendations ADD COLUMN {col} {col_type}")
             except Exception:
                 pass
+        try:
+            cursor.execute(f"ALTER TABLE tr_audit_recommendations ADD COLUMN score_source {'VARCHAR(10)' if is_mysql else 'TEXT'}")
+        except Exception:
+            pass
                 
         # 3. SQLite 테이블이 존재하지 않는 경우 자동 생성 보장
         if not is_mysql:
@@ -1235,8 +1239,8 @@ def migrate_targets():
         insert_sql = """
             INSERT INTO tr_audit_recommendations
                 (code, name, current_price, target_price, upside, opinion, data_date, created_at,
-                 score, roe, debt, reason, news_summary, rec_type, one_liner, disc_json, sector, operating_growth, revenue_growth, pbr, op_profit)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 score, roe, debt, reason, news_summary, rec_type, one_liner, disc_json, sector, operating_growth, revenue_growth, pbr, op_profit, score_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         
         now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -1268,7 +1272,8 @@ def migrate_targets():
                 float(r['operating_growth']) if r.get('operating_growth') is not None else 0.0,
                 float(r['revenue_growth']) if r.get('revenue_growth') is not None else 0.0,
                 float(r['pbr']) if r.get('pbr') is not None else 0.0,
-                float(r['op_profit']) if r.get('op_profit') is not None else 0.0
+                float(r['op_profit']) if r.get('op_profit') is not None else 0.0,
+                r.get('score_source')
             )
             for r in records
         ]
@@ -1381,7 +1386,8 @@ def get_stock_pool():
                 "opinion": rec.get('opinion', ''),
                 "operating_growth": rec.get('operating_growth') if rec.get('operating_growth') is not None else 0.0,
                 "revenue_growth": rec.get('revenue_growth') if rec.get('revenue_growth') is not None else 0.0,
-                "op_profit": rec.get('op_profit') if rec.get('op_profit') is not None else 0.0
+                "op_profit": rec.get('op_profit') if rec.get('op_profit') is not None else 0.0,
+                "score_source": rec.get('score_source')
             })
             
         # 추천이 아닌 일반 풀 종목 추가
@@ -1417,7 +1423,23 @@ def get_stock_pool():
         results.sort(key=lambda x: x['priority_score'] or 0.0, reverse=True)
         
         combined = results + other_stocks
+
+        # 선정 방식 표시: 대화 선정(AI) / 자동 집계(키워드) 및 선정 시각
+        sources = [r.get('score_source') for r in rec_rows if r.get('rec_type') in ('kospi', 'kosdaq')]
+        if any(src in ('ai', 'ai-kw') for src in sources):
+            sel_source = 'ai'
+        elif any(src == 'keyword' for src in sources):
+            sel_source = 'keyword'
+        else:
+            sel_source = None
+        created = [str(r.get('created_at')) for r in rec_rows if r.get('rec_type') in ('kospi', 'kosdaq') and r.get('created_at')]
+        selection = {
+            'source': sel_source,
+            'selected_at': max(created) if created else None,
+            'fallback_count': sum(1 for src in sources if src == 'ai-kw')
+        }
         return jsonify({
+            "selection": selection,
             "ranked_by": "sector",
             "top_sectors": top_sectors,
             "stocks": combined

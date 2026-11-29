@@ -13,6 +13,7 @@
 - **드라이브 백업 동기화**: `python drive_sync.py`
 - **내일의 공략주 선정 파이프라인** (KOSPI 30 + KOSDAQ 30 → 시장별 TOP 10, 총 20선. 개발2팀 김희선·김도희 담당. 상세 절차·점수 공식은 [추천종목_선정_작업지침서.md](추천종목_선정_작업지침서.md) 참조):
   - **평일 자동 실행**: crontab 평일 20:30 `python auto_pipeline.py` (시가총액 보정 → `run_pipeline.py` → 한 줄 요약 적재, 최신 원본 엑셀 자동 선택, 휴장일 건너뜀, 로그 `pipeline.log`). 수동 즉시 실행은 `python auto_pipeline.py --force`
+  - **대화 선정 (AI 분석)**: "선정 작업 진행하자" 요청 시 AI가 대화에서 뉴스·공시를 읽고 `results/ai_qualitative_scores.json` 작성 → `python process_final_recommendations.py --ai_scores results/ai_qualitative_scores.json`. 자동 집계는 AI API를 쓰지 않고 키워드 점수만 사용
   - **일괄 실행 (수동)**: `python run_pipeline.py --source_file results/kospi,kosdaq_all_<날짜_시간>.xlsx`
   - 단계별 실행 시:
     1. `python filter_financial_top20.py --source_file <엑셀경로>` — 하드 필터 + 시장별 정량 점수 → `results/financial_kospi_top30.json`, `results/financial_kosdaq_top30.json`

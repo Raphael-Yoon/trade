@@ -138,9 +138,10 @@ HISTORY_COLUMNS = [
     ('disc_adj', 'REAL', 'DOUBLE'), ('trend_adj', 'REAL', 'DOUBLE'), ('flow_adj', 'REAL', 'DOUBLE'),
     ('final_score', 'REAL', 'DOUBLE'), ('foreign_flow_ratio', 'REAL', 'DOUBLE'), ('inst_flow_ratio', 'REAL', 'DOUBLE'),
     ('ma5_diff', 'REAL', 'DOUBLE'), ('ma20_diff', 'REAL', 'DOUBLE'),
+    ('score_source', 'TEXT', 'VARCHAR(10)'),   # 뉴스·공시 점수 출처: keyword(자동 집계) / ai(대화 선정) / ai-kw(대화 선정 중 AI 점수 누락→키워드 대체)
 ]
 
-def build_history_rows(candidates, scored, excluded, run_date, run_at):
+def build_history_rows(candidates, scored, excluded, run_date, run_at, run_source='keyword'):
     """후보 60종목 전체(선정·탈락·제외)를 기록용 행으로 만든다. 이후 실제 수익률과 대조해 가중치를 검증하기 위함."""
     rows = []
     for mkt in ('kospi', 'kosdaq'):
@@ -165,23 +166,49 @@ def build_history_rows(candidates, scored, excluded, run_date, run_at):
                 'foreign_flow_ratio': s['foreign_flow_ratio'] if s else None,
                 'inst_flow_ratio': s['inst_flow_ratio'] if s else None,
                 'ma5_diff': c.get('ma5_diff'), 'ma20_diff': c.get('ma20_diff'),
+                'score_source': s['score_source'] if s else run_source,
             })
     return rows
 
-def save_history(cursor, rows, run_date, mysql=False):
-    """tr_audit_recommendation_history에 저장. 같은 날 재실행 시 그날 기록만 교체한다."""
+def save_history(cursor, rows, run_date, mysql=False, run_source='keyword'):
+    """tr_audit_recommendation_history에 저장. 같은 날 같은 방식(keyword/ai)으로 재실행 시 그 기록만 교체한다.
+    자동 집계(keyword)와 대화 선정(ai) 기록은 같은 날에도 따로 남아 서로 비교할 수 있다."""
     ph = '%s' if mysql else '?'
     col_defs = ', '.join(f"{n} {(my if mysql else lite)}" for n, lite, my in HISTORY_COLUMNS)
     pk = 'id INT AUTO_INCREMENT PRIMARY KEY' if mysql else 'id INTEGER PRIMARY KEY AUTOINCREMENT'
     cursor.execute(f"CREATE TABLE IF NOT EXISTS tr_audit_recommendation_history ({pk}, {col_defs})")
-    cursor.execute(f"DELETE FROM tr_audit_recommendation_history WHERE run_date = {ph}", (run_date,))
+    try:
+        cursor.execute(f"ALTER TABLE tr_audit_recommendation_history ADD COLUMN score_source {'VARCHAR(10)' if mysql else 'TEXT'}")
+    except Exception:
+        pass  # 이미 존재
+    cursor.execute(f"DELETE FROM tr_audit_recommendation_history WHERE run_date = {ph} AND (score_source = {ph} OR score_source = {ph} OR score_source IS NULL)",
+                   (run_date, run_source, f"{run_source}-kw"))
     names = [n for n, _, _ in HISTORY_COLUMNS]
     sql = f"INSERT INTO tr_audit_recommendation_history ({', '.join(names)}) VALUES ({', '.join([ph] * len(names))})"
     for r in rows:
         cursor.execute(sql, tuple(r[n] for n in names))
 
+def load_ai_scores(path):
+    """대화 선정 시 AI가 작성한 뉴스·공시 정성 점수 파일을 읽는다.
+    형식: {"analyzed_at": "...", "scores": {"종목코드": {"news_adj": -1.5~1.5, "disc_adj": -1.5~1.5,
+           "one_liner": "선택", "reason": "선택"}}}"""
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    scores = data.get('scores', data)
+    print(f"[*] AI 정성 점수 파일 로드: {path} ({len(scores)}종목)")
+    return scores
+
 def main():
-    print("[*] Starting Step 3 & 4 Qualitative Re-ranking...")
+    import argparse
+    parser = argparse.ArgumentParser(description='공략주 3·4단계 점수화 및 적재')
+    parser.add_argument('--ai_scores', type=str, default=None,
+                        help='대화 선정 시 AI가 작성한 뉴스·공시 정성 점수 JSON. 없으면 키워드 점수(자동 집계)')
+    parser.add_argument('--history_only', action='store_true',
+                        help='화면용 결과(JSON·추천 테이블)는 건드리지 않고 선정 이력만 기록 (그날 대화 선정 결과 보호용)')
+    args, _ = parser.parse_known_args()
+    ai_scores = load_ai_scores(args.ai_scores) if args.ai_scores else {}
+    run_source = 'ai' if args.ai_scores else 'keyword'
+    print(f"[*] Starting Step 3 & 4 Qualitative Re-ranking... (뉴스·공시 점수: {'AI 대화 분석' if ai_scores else '키워드'})")
     results_dir = TRADE_DIR / 'results'
     context_file = results_dir / 'pool_context_top20.json'
     
@@ -238,12 +265,23 @@ def main():
         # 최종 점수 계산: 1단계 정량점수 + 뉴스(±1.5) + 공시(±1.5) + 추세·수급(±3.0)
         step1_score = c['score']
         news_adj = (news_score - 50.0) * 0.03
+        score_source = run_source            # 'keyword' 또는 'ai'
+        ai = ai_scores.get(code)
+        if ai is not None:
+            # 대화 선정: AI가 뉴스·공시를 읽고 매긴 점수로 대체 (각 ±1.5 한도)
+            news_adj = max(-1.5, min(1.5, float(ai.get('news_adj', 0.0) or 0.0)))
+            disc_impact = max(-1.5, min(1.5, float(ai.get('disc_adj', 0.0) or 0.0)))
+            score_source = 'ai'
+        elif ai_scores:
+            print(f"  [!] {name}({code}): AI 점수 누락 → 키워드 점수 사용")
+            score_source = 'ai-kw'           # 대화 선정 중 AI 점수가 없어 키워드로 대체된 종목
         final_score = step1_score + news_adj + disc_impact + trend_flow_adj
         scored.append({
             'code': code, 'rec_type': rec_type, 'final_score': round(final_score, 2),
             'news_adj': round(news_adj, 3), 'disc_adj': round(disc_impact, 3),
             'trend_adj': trend_adj, 'flow_adj': flow_adj,
             'foreign_flow_ratio': f_ratio, 'inst_flow_ratio': i_ratio,
+            'score_source': score_source,
         })
 
         opinion = "적극매수" if final_score >= 80 else ("매수" if final_score >= 60 else "보유")
@@ -278,6 +316,13 @@ def main():
         else:
             reason = f"[{c['sector']}] 특이 공시 및 시장 노이즈가 최소화된 안정적인 펀더멘털 집중 구간입니다."
         
+        # 대화 선정: AI가 작성한 한 줄 요약·분석 사유가 있으면 우선 사용
+        if ai is not None:
+            if ai.get('one_liner'):
+                one_liner = str(ai['one_liner']).strip()
+            if ai.get('reason'):
+                reason = f"[{c['sector']}] " + str(ai['reason']).strip()
+
         result_item = {
             'code': code,
             'name': name,
@@ -303,7 +348,8 @@ def main():
             'rec_type': rec_type,
             'one_liner': one_liner,
             'opinion': opinion,
-            'data_date': c['data_date']
+            'data_date': c['data_date'],
+            'score_source': score_source
         }
         
         if rec_type == 'kospi':
@@ -325,9 +371,12 @@ def main():
     
     # 1. 파일 저장
     rec_json_file = results_dir / 'sector_recommendations.json'
-    with open(rec_json_file, 'w', encoding='utf-8') as f:
-        json.dump(combined, f, ensure_ascii=False, indent=2)
-    print(f"[+] Saved sector_recommendations.json")
+    if args.history_only:
+        print("[*] --history_only: 화면용 결과는 유지하고 선정 이력만 기록합니다.")
+    else:
+        with open(rec_json_file, 'w', encoding='utf-8') as f:
+            json.dump(combined, f, ensure_ascii=False, indent=2)
+        print(f"[+] Saved sector_recommendations.json")
     
     # 2. SQLite DB 적재
     print(f"[*] Writing to local SQLite DB: {SQLITE_PATH}")
@@ -341,30 +390,34 @@ def main():
             cursor.execute(f"ALTER TABLE tr_audit_recommendations ADD COLUMN {col} REAL")
         except sqlite3.OperationalError:
             pass
+    try:
+        cursor.execute("ALTER TABLE tr_audit_recommendations ADD COLUMN score_source TEXT")
+    except sqlite3.OperationalError:
+        pass
     
     # 기존 시장별/구 트랙 데이터 일괄 삭제 후 재적재
-    cursor.execute("DELETE FROM tr_audit_recommendations WHERE rec_type IN ('kospi', 'kosdaq', 'large_cap', 'mid_cap', 'small_cap', 'value', 'momentum')")
-    
     now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    for r in combined:
+    if not args.history_only:
+        cursor.execute("DELETE FROM tr_audit_recommendations WHERE rec_type IN ('kospi', 'kosdaq', 'large_cap', 'mid_cap', 'small_cap', 'value', 'momentum')")
+    for r in ([] if args.history_only else combined):
         cursor.execute("""
             INSERT INTO tr_audit_recommendations
             (code, name, sector, current_price, target_price, upside, opinion, data_date, created_at,
              score, roe, debt, reason, news_summary, rec_type, one_liner, disc_json,
              operating_growth, revenue_growth, pbr, op_profit,
-             adjusted_debt, prepayments, prep_growth, operating_margin, base_score)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             adjusted_debt, prepayments, prep_growth, operating_margin, base_score, score_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             r['code'], r['name'], r['sector'], r['current_price'], r['target_price'], r['upside'],
             r['opinion'], r['data_date'], now_str, r['score'], r['roe'], r['debt'], r['reason'],
             r['news_summary'], r['rec_type'], r['one_liner'], r['disc_json'],
             r['operating_growth'], r['revenue_growth'], r['pbr'], r['op_profit'],
-            r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score']
+            r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score'], r['score_source']
         ))
     run_dt = datetime.now()
     run_date = run_dt.strftime('%Y-%m-%d')
-    history_rows = build_history_rows(candidates, scored, excluded, run_date, now_str)
-    save_history(cursor, history_rows, run_date)
+    history_rows = build_history_rows(candidates, scored, excluded, run_date, now_str, run_source)
+    save_history(cursor, history_rows, run_date, run_source=run_source)
     conn.commit()
     conn.close()
     print(f"[+] DB Load Successful! (선정 이력 {len(history_rows)}건 → tr_audit_recommendation_history, {run_date})")
@@ -392,23 +445,28 @@ def main():
                     m_cursor.execute(f"ALTER TABLE tr_audit_recommendations ADD COLUMN {col} DOUBLE")
                 except Exception:
                     pass
-            m_cursor.execute("DELETE FROM tr_audit_recommendations WHERE rec_type IN ('kospi', 'kosdaq', 'large_cap', 'mid_cap', 'small_cap', 'value', 'momentum')")
-            for r in combined:
+            try:
+                m_cursor.execute("ALTER TABLE tr_audit_recommendations ADD COLUMN score_source VARCHAR(10)")
+            except Exception:
+                pass
+            if not args.history_only:
+                m_cursor.execute("DELETE FROM tr_audit_recommendations WHERE rec_type IN ('kospi', 'kosdaq', 'large_cap', 'mid_cap', 'small_cap', 'value', 'momentum')")
+            for r in ([] if args.history_only else combined):
                 m_cursor.execute("""
                     INSERT INTO tr_audit_recommendations
                     (code, name, sector, current_price, target_price, upside, opinion, data_date, created_at,
                      score, roe, debt, reason, news_summary, rec_type, one_liner, disc_json,
                      operating_growth, revenue_growth, pbr, op_profit,
-                     adjusted_debt, prepayments, prep_growth, operating_margin, base_score)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     adjusted_debt, prepayments, prep_growth, operating_margin, base_score, score_source)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (
                     r['code'], r['name'], r['sector'], r['current_price'], r['target_price'], r['upside'],
                     r['opinion'], r['data_date'], now_str, r['score'], r['roe'], r['debt'], r['reason'],
                     r['news_summary'], r['rec_type'], r['one_liner'], r['disc_json'],
                     r['operating_growth'], r['revenue_growth'], r['pbr'], r['op_profit'],
-                    r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score']
+                    r['adjusted_debt'], r['prepayments'], r['prep_growth'], r['operating_margin'], r['base_score'], r['score_source']
                 ))
-            save_history(m_cursor, history_rows, run_date, mysql=True)
+            save_history(m_cursor, history_rows, run_date, mysql=True, run_source=run_source)
             m_conn.commit()
             m_conn.close()
             print("[+] MySQL DB Load Successful!")
