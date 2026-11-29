@@ -24,6 +24,10 @@ DATABASE_URL = os.getenv('DATABASE_URL')
 SQLITE_PATH = TRADE_DIR / 'trade.db'
 
 
+
+# 시장별 1차 후보 수 (KOSPI·KOSDAQ 각각). 2026-11-29 30 → 50 확대
+POOL_SIZE = 50
+
 def resolve_market_map(df):
     """각 종목의 시장구분(KOSPI / KOSDAQ)을 판별한다.
     우선순위: (1) 엑셀 '시장구분' 컬럼 -> (2) tr_stocks_master DB -> (3) 네이버 모바일 API 폴백
@@ -290,9 +294,9 @@ def main():
     unknown_cnt = int((df['market'] == 'UNKNOWN').sum())
     print(f"[*] Market Pool Split -> KOSPI: {len(kospi_pool)}개, KOSDAQ: {len(kosdaq_pool)}개 (미매핑 제외: {unknown_cnt}개)")
 
-    # 7. 시장별 상위 30개 종목 추출 (총 60개 후보)
-    top_kospi = kospi_pool.sort_values(by='unified_score', ascending=False).head(30).copy()
-    top_kosdaq = kosdaq_pool.sort_values(by='unified_score', ascending=False).head(30).copy()
+    # 7. 시장별 상위 POOL_SIZE개 종목 추출 (총 2×POOL_SIZE개 후보)
+    top_kospi = kospi_pool.sort_values(by='unified_score', ascending=False).head(POOL_SIZE).copy()
+    top_kosdaq = kosdaq_pool.sort_values(by='unified_score', ascending=False).head(POOL_SIZE).copy()
 
     def to_dict_list(target_df, score_col):
         result = []
@@ -329,6 +333,7 @@ def main():
     results_dir = TRADE_DIR / 'results'
     results_dir.mkdir(parents=True, exist_ok=True)
 
+    # 파일명은 호환을 위해 'top30' 유지 (실제 건수는 POOL_SIZE)
     kospi_file = results_dir / 'financial_kospi_top30.json'
     kosdaq_file = results_dir / 'financial_kosdaq_top30.json'
 

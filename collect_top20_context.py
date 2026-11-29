@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-STEP 2 — 1단계 선출 종목(KOSPI 30 + KOSDAQ 30, 총 60종목) 대상 뉴스·공시·수급 데이터 수집
+STEP 2 — 1단계 선출 종목(KOSPI 50 + KOSDAQ 50, 총 100종목) 대상 뉴스·공시·수급 데이터 수집
 역할: 1단계 선출 후보군의 실시간 주가·뉴스·공시·수급을 수집하여 pool_context_top20.json을 생성한다.
 """
 import sys
@@ -145,7 +145,7 @@ def collect_stock_context(cand, rec_type, dart_client=None):
     }
 
 def main():
-    print("[*] Starting Step 2 Context Collection (KOSPI 30 + KOSDAQ 30)...")
+    print("[*] Starting Step 2 Context Collection (KOSPI 50 + KOSDAQ 50)...")
     results_dir = TRADE_DIR / 'results'
     kospi_file = results_dir / 'financial_kospi_top30.json'
     kosdaq_file = results_dir / 'financial_kosdaq_top30.json'

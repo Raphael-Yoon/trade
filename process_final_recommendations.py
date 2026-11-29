@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 STEP 3 & 4 — 정성 평가 및 최종 1~10위 선발 & DB 적재
-역할: pool_context_top20.json 데이터(코스피 30 + 코스닥 30)를 로드하여 뉴스 감성, 공시 가감점, 추세·수급 보정을 반영하고,
+역할: pool_context_top20.json 데이터(코스피 50 + 코스닥 50)를 로드하여 뉴스 감성, 공시 가감점, 추세·수급 보정을 반영하고,
       코스피(kospi), 코스닥(kosdaq) 각각 최종 상위 10개 종목(총 20선)을 선발해 DB 및 sector_recommendations.json에 저장한다.
 """
 import sys
@@ -142,7 +142,7 @@ HISTORY_COLUMNS = [
 ]
 
 def build_history_rows(candidates, scored, excluded, run_date, run_at, run_source='keyword'):
-    """후보 60종목 전체(선정·탈락·제외)를 기록용 행으로 만든다. 이후 실제 수익률과 대조해 가중치를 검증하기 위함."""
+    """후보 전체(시장별 50종목, 선정·탈락·제외)를 기록용 행으로 만든다. 이후 실제 수익률과 대조해 가중치를 검증하기 위함."""
     rows = []
     for mkt in ('kospi', 'kosdaq'):
         pool = sorted([c for c in candidates if c['rec_type'] == mkt], key=lambda x: -float(x.get('score', 0) or 0))

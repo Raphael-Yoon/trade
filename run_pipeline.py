@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 내일의 공략주 KOSPI / KOSDAQ 2대 시장 트랙 전체 실행 마스터 파이프라인
-(1차: KOSPI 30 + KOSDAQ 30 = 60종목 선별 -> 2차: 뉴스/공시/수급 수집 -> 3·4차: 점수화 및 각 TOP 10 총 20선 적재)
+(1차: KOSPI 50 + KOSDAQ 50 = 100종목 선별 -> 2차: 뉴스/공시/수급 수집 -> 3·4차: 점수화 및 각 TOP 10 총 20선 적재)
 사용법: python run_pipeline.py --source_file results/[엑셀파일명].xlsx
 """
 import sys
@@ -59,12 +59,12 @@ def main():
     print(f"      - 분석 소스: {source_desc}")
     print("====================================================================")
 
-    # 1단계: 정량 선별 (KOSPI 30종목 + KOSDAQ 30종목 = 총 60개 후보군 추출)
-    print("\n[Step 1] 1차 재무 정량 필터링 및 시장별 30위 후보군(총 60종목) 선출 진행...")
+    # 1단계: 정량 선별 (KOSPI 50종목 + KOSDAQ 50종목 = 총 100개 후보군 추출)
+    print("\n[Step 1] 1차 재무 정량 필터링 및 시장별 50위 후보군(총 100종목) 선출 진행...")
     run_script(cmd_step1)
 
     # 2단계: 실시간 뉴스, 공시, 추세·수급 데이터 수집
-    print("\n[Step 2] 선출 후보 60개 종목에 대한 실시간 뉴스·DART 공시·수급 통합 수집 진행...")
+    print("\n[Step 2] 선출 후보 100개 종목에 대한 실시간 뉴스·DART 공시·수급 통합 수집 진행...")
     run_script([VENV_PYTHON, PROJECT_ROOT / 'collect_top20_context.py'])
 
     # 3단계 & 4단계: 정성 분석 점수화 및 SQLite/MySQL DB & JSON 배포 적재
