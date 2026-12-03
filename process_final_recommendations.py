@@ -229,11 +229,17 @@ def main():
         code = c['code']
         rec_type = c['rec_type']
 
-        # Hard Filter: 중대 공시 리스크 (오탐 방지를 위해 감사의견 비적정·횡령·배임 키워드 정밀 매칭)
+        # Hard Filter 1: 매매거래정지 종목 즉시 제외
+        if c.get('is_halted'):
+            print(f"  [제외] {name}({code}): 매매거래정지 종목")
+            excluded[code] = '매매거래정지'
+            continue
+
+        # Hard Filter 2: 중대 공시 리스크 (오탐 방지를 위해 감사의견 비적정·횡령·배임·거래정지 키워드 정밀 매칭)
         has_critical_risk = False
         for d in c.get('disclosures', []):
             rpt = d.get('report_nm', '')
-            if any(t in rpt for t in ['의견거절', '부적정', '감사의견한정', '의견한정', '감사범위제한', '비적정', '배임', '횡령']):
+            if any(t in rpt for t in ['의견거절', '부적정', '감사의견한정', '의견한정', '감사범위제한', '비적정', '배임', '횡령', '매매거래정지', '상장적격성실질심사', '상장폐지']):
                 has_critical_risk = True
                 break
         if has_critical_risk:

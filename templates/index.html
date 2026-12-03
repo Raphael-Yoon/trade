@@ -4041,18 +4041,25 @@
                 </div>`;
         }
 
-        // [김미수·유병욱] 관심 리스트 신호별 묶음 요약 + 업종 쏠림 경고 (관심 리스트 종목만 대상)
+        // [김미수·유병욱] 관심 리스트 신호별 묶음 요약 + 업종 쏠림 경고 (관심 리스트 개별 종목 대상, ETF 제외)
         function renderWatchlistSummary(codes) {
             const box = document.getElementById('rtWatchlistSummary');
             if (!box) return;
-            const zs = (codes || []).map(c => ({ code: c, z: (window.watchlistEntryZones || {})[c] })).filter(x => x.z && x.z.current_price);
+            const isEtfItem = (z) => {
+                if (!z) return false;
+                if (z.is_etf) return true;
+                return /(?:^|\s)(KODEX|TIGER|KBSTAR|RISE|ACE|SOL|HANARO|ARIRANG|KOSEF|PLUS|TIMEFOLIO|WOORI|KIWOOM|BNK|TREX|HK|1Q)\b|ETF|ETN|인버스|레버리지/i.test(z.name || '');
+            };
+            const zs = (codes || [])
+                .map(c => ({ code: c, z: (window.watchlistEntryZones || {})[c] }))
+                .filter(x => x.z && x.z.current_price && !isEtfItem(x.z));
             if (zs.length === 0) { box.innerHTML = ''; return; }
 
             const groups = [
                 { key: 'buy',  title: '🟢 매수 구간',        desc: '1차·2차 구간 또는 2차 돌파', color: '#34d399', bg: 'rgba(16, 185, 129, 0.10)', test: z => ['entry1', 'entry2', 'breakout'].includes(z.status) },
                 { key: 'over', title: '⏸️ 이격 관망',        desc: '이미 많이 올라 눌림 대기',   color: '#f87171', bg: 'rgba(248, 113, 113, 0.08)', test: z => z.status === 'over' },
                 { key: 'up',   title: '⏳ 상승 추세 관망',   desc: '상승 추세, 1·2차 사이',      color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.08)', test: z => z.status === 'wait' && z.trend === 'uptrend' },
-                { key: 'down', title: '📉 하락 추세 관망',   desc: '하락 추세, 반등 신호 없음',  color: '#60a5fa', bg: 'rgba(96, 165, 250, 0.08)', test: z => z.status === 'wait' && z.trend !== 'uptrend' }
+                { key: 'down', title: '📉 하락 추세 관망',   desc: '하락·데드크로스, 반등 확인 대기',  color: '#60a5fa', bg: 'rgba(96, 165, 250, 0.08)', test: z => z.status === 'caution' || (z.status === 'wait' && z.trend !== 'uptrend') }
             ];
             const chip = ({ code, z }) => {
                 let cross = '';
@@ -4084,7 +4091,7 @@
 
             box.innerHTML = `
                 <div style="display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:16px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.07);">
-                    <div style="font-size:12px; color:#94a3b8; font-weight:700;">📋 관심 리스트 신호 요약 <span style="font-weight:600; color:#64748b;">(5일·20일선 기준 참고 지표, 종목을 누르면 카드로 이동)</span></div>
+                    <div style="font-size:12px; color:#94a3b8; font-weight:700;">📋 관심 리스트 신호 요약 <span style="font-weight:600; color:#64748b;">(5일·20일선 기준 참고 지표 · ETF 제외, 종목을 누르면 카드로 이동)</span></div>
                     ${rows}
                     ${warn}
                 </div>`;
@@ -4096,6 +4103,7 @@
                 entry2:   { bg: 'rgba(56, 189, 248, 0.18)', color: '#38bdf8', border: 'rgba(56, 189, 248, 0.4)' },
                 breakout: { bg: 'rgba(99, 102, 241, 0.22)', color: '#a5b4fc', border: 'rgba(99, 102, 241, 0.45)' },
                 wait:     { bg: 'rgba(251, 191, 36, 0.15)', color: '#fbbf24', border: 'rgba(251, 191, 36, 0.35)' },
+                caution:  { bg: 'rgba(96, 165, 250, 0.16)', color: '#60a5fa', border: 'rgba(96, 165, 250, 0.4)' },
                 over:     { bg: 'rgba(148, 163, 184, 0.15)', color: '#94a3b8', border: 'rgba(148, 163, 184, 0.3)' },
                 unknown:  { bg: 'rgba(255, 255, 255, 0.06)', color: '#94a3b8', border: 'rgba(255, 255, 255, 0.1)' }
             };
@@ -4134,6 +4142,13 @@
                             action: '👉 지금 사지 말고 대기',
                             color: '#fbbf24',
                             guide: `중간에 낀 어중간한 가격입니다.<br>• 내려오면 <b>${p1}</b>에서 1차 매수<br>• 올라가면 <b>${p2}</b> 돌파 확인 후 매수`
+                        },
+                        caution: {
+                            action: '👉 하락 진행 중 — 지금 매수 금지',
+                            color: '#60a5fa',
+                            guide: z.cross === 'dead'
+                                ? `최근 데드크로스로 추세가 꺾인 상태입니다.<br>바닥을 다지고 <b>${p1}</b> 위로 안착하거나 <b>${p2}</b> 돌파를 확인한 뒤 들어가세요.`
+                                : `지지선(<b>${p1}</b>) 아래로 밀려 하락 중입니다.<br>떨어지는 칼날은 피하고 <b>${p1}</b> 회복 여부를 먼저 확인하세요.`
                         },
                         entry2: {
                             action: '👉 상승 중 2차 진입 가능',

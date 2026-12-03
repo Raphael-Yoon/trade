@@ -2087,17 +2087,29 @@ def get_entry_zones(ticker, force=False):
                     e1_diff = round((cur - e1_price) / e1_price * 100, 1) if e1_price > 0 else 0.0
                     e2_diff = round((cur - e2_price) / e2_price * 100, 1) if e2_price > 0 else 0.0
 
-                    if e1_diff <= 2.5:
-                        st, st_lbl = 'entry1', '🟢 1차 구간'
-                    elif cur >= e2_price:
-                        if regime == 'reversal':
+                    if regime == 'reversal':
+                        # 하락 추세(MA5 < MA20): 5일선 아래 이탈 중이거나 최근 5일 내 데드크로스면 매수 구간 제외
+                        if cur >= e2_price and cross != 'dead':
                             st, st_lbl = 'breakout', '🚀 2차 돌파'
-                        elif e2_diff <= 2.5:
-                            st, st_lbl = 'entry2', '💎 2차 구간'
+                        elif cross == 'dead' or cur < e1_price:
+                            st, st_lbl = 'caution', '📉 하락 관망'
+                        elif e1_diff <= 2.5:
+                            st, st_lbl = 'entry1', '🟢 1차 구간'
                         else:
-                            st, st_lbl = 'over', '⏸️ 이격 관망'
+                            st, st_lbl = 'wait', '⏳ 1~2차 관망'
                     else:
-                        st, st_lbl = 'wait', '⏳ 1~2차 관망'
+                        # 상승 추세(MA5 >= MA20): 20일선(-2.5% 초과) 이탈 시 하락 관망, 부근 지지 시 1차 구간
+                        if e1_diff < -2.5:
+                            st, st_lbl = 'caution', '📉 하락 관망'
+                        elif e1_diff <= 2.5:
+                            st, st_lbl = 'entry1', '🟢 1차 구간'
+                        elif cur >= e2_price:
+                            if e2_diff <= 2.5:
+                                st, st_lbl = 'entry2', '💎 2차 구간'
+                            else:
+                                st, st_lbl = 'over', '⏸️ 이격 관망'
+                        else:
+                            st, st_lbl = 'wait', '⏳ 1~2차 관망'
 
                     result.update({
                         'current_price': cur,
@@ -2146,18 +2158,24 @@ def get_watchlist_entry_zones():
         # 업종·종목명 부가 (캐시 원본은 건드리지 않도록 복사본에 추가)
         sector_map = get_sector_map()
         names = {}
+        etf_codes = set()
         try:
             conn = _new_db_conn()
             cur = conn.cursor()
             cur.execute("SELECT code, name FROM tr_my_stocks")
             names = {dict(r)['code']: dict(r)['name'] for r in cur.fetchall()}
+            cur.execute("SELECT code FROM tr_stocks_master WHERE market = 'ETF'")
+            etf_codes = {dict(r)['code'] for r in cur.fetchall()}
             conn.close()
         except Exception:
             pass
+        etf_name_re = re.compile(r'(?:^|\s)(KODEX|TIGER|KBSTAR|RISE|ACE|SOL|HANARO|ARIRANG|KOSEF|PLUS|TIMEFOLIO|WOORI|KIWOOM|BNK|TREX|HK|1Q)\b|ETF|ETN|인버스|레버리지', re.I)
         for code in list(results.keys()):
             results[code] = dict(results[code])
+            stock_name = names.get(code, code)
             results[code]['sector'] = sector_map.get(code) or '기타·ETF'
-            results[code]['name'] = names.get(code, code)
+            results[code]['name'] = stock_name
+            results[code]['is_etf'] = (code in etf_codes) or bool(etf_name_re.search(str(stock_name)))
         return jsonify({
             'zones': results,
             'updated_at': datetime.now().strftime('%H:%M:%S')

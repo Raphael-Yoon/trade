@@ -100,6 +100,28 @@ def collect_stock_context(cand, rec_type, dart_client=None):
         except Exception:
             pass
 
+    # 거래정지 / 시장경보 여부 조회 (네이버 모바일 basic API)
+    is_halted = False
+    market_alert = ''
+    try:
+        import requests as _req
+        b_res = _req.get(
+            f"https://m.stock.naver.com/api/stock/{code}/basic",
+            headers={'User-Agent': 'Mozilla/5.0'},
+            timeout=5
+        )
+        if b_res.status_code == 200:
+            b_data = b_res.json()
+            stop_info = b_data.get('tradeStopType') or {}
+            is_halted = (
+                b_data.get('tradableStatus') == 'halt'
+                or stop_info.get('name') == 'HALTED'
+                or str(stop_info.get('code', '')) == '2'
+            )
+            market_alert = (b_data.get('marketAlertType') or {}).get('text', '') or ''
+    except Exception:
+        pass
+
     # 기술적 이동평균선 격차
     ma5_diff = naver_data.get('ma5_diff', 0.0)
     ma20_diff = naver_data.get('ma20_diff', 0.0)
@@ -138,6 +160,8 @@ def collect_stock_context(cand, rec_type, dart_client=None):
         'inst_5d_amount': naver_data.get('inst_5d_amount', 0),
         'avg_trading_value_20d': naver_data.get('avg_trading_value_20d', 0),
         'price_position_52w': naver_data.get('price_position_52w', 50.0),
+        'is_halted': is_halted,
+        'market_alert': market_alert,
         'news': news,
         'disclosures': disclosures,
         'rec_type': rec_type,
