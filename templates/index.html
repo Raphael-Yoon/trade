@@ -3598,30 +3598,35 @@
                             if (idx.charts) window.futuresChartUrls = idx.charts;
                             const divAlert = idx.divergence_alert || {};
                             const alertBox = document.getElementById('marketDivergenceAlert');
+                            const levelStyle = {
+                                danger:      { bg: 'rgba(239, 68, 68, 0.16)', bd: 'rgba(239, 68, 68, 0.55)', tc: '#fca5a5', badgeBg: 'rgba(239,68,68,0.25)', cardBd: 'rgba(239,68,68,0.65)', glow: 'rgba(239,68,68,0.22)', btnBg: 'rgba(239,68,68,0.22)', btnBd: 'rgba(239,68,68,0.5)', btnC: '#fecaca' },
+                                warn:        { bg: 'rgba(245, 158, 11, 0.15)', bd: 'rgba(245, 158, 11, 0.50)', tc: '#fcd34d', badgeBg: 'rgba(245,158,11,0.22)', cardBd: 'rgba(245,158,11,0.60)', glow: 'rgba(245,158,11,0.18)', btnBg: 'rgba(245,158,11,0.22)', btnBd: 'rgba(245,158,11,0.5)', btnC: '#fde68a' },
+                                opportunity: { bg: 'rgba(16, 185, 129, 0.16)', bd: 'rgba(16, 185, 129, 0.55)', tc: '#6ee7b7', badgeBg: 'rgba(16,185,129,0.22)', cardBd: 'rgba(16,185,129,0.60)', glow: 'rgba(16,185,129,0.20)', btnBg: 'rgba(16,185,129,0.22)', btnBd: 'rgba(16,185,129,0.5)', btnC: '#a7f3d0' },
+                            }[divAlert.level] || null;
                             if (alertBox) {
-                                if (divAlert.active) {
-                                    const isDanger = divAlert.level === 'danger';
-                                    const bg = isDanger ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.15)';
-                                    const bd = isDanger ? 'rgba(239, 68, 68, 0.55)' : 'rgba(245, 158, 11, 0.5)';
-                                    const tc = isDanger ? '#fca5a5' : '#fcd34d';
+                                if (divAlert.active && levelStyle) {
+                                    const rebuyBtnHtml = divAlert.show_rebuy_btn
+                                        ? `<button onclick="toggleRebuyDrawer(true)" style="padding:7px 14px; border-radius:10px; background:${levelStyle.btnBg}; border:1px solid ${levelStyle.btnBd}; color:${levelStyle.btnC}; font-size:12px; font-weight:800; cursor:pointer; white-space:nowrap;">♻️ 재매수 시뮬 열기</button>`
+                                        : '';
                                     alertBox.style.display = 'block';
                                     alertBox.innerHTML = `
-                                        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 18px; border-radius:14px; background:${bg}; border:1px solid ${bd}; box-shadow:0 4px 18px rgba(0,0,0,0.25);">
-                                            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px; color:#f8fafc; line-height:1.5;">
-                                                <span style="font-weight:900; color:${tc}; white-space:nowrap;">${divAlert.title}</span>
+                                        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 18px; border-radius:14px; background:${levelStyle.bg}; border:1px solid ${levelStyle.bd}; box-shadow:0 4px 18px rgba(0,0,0,0.25);">
+                                            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px; color:#f8fafc; line-height:1.5; flex:1; min-width:240px;">
+                                                <span style="font-weight:900; color:${levelStyle.tc}; white-space:nowrap;">${divAlert.title}</span>
                                                 <span style="color:#e2e8f0; font-weight:600;">${divAlert.message}</span>
                                             </div>
+                                            ${rebuyBtnHtml}
                                         </div>`;
                                 } else {
                                     alertBox.style.display = 'none';
                                     alertBox.innerHTML = '';
                                 }
                             }
-                            const divBadge = divAlert.active
-                                ? `<span style="margin-left:6px;font-size:10px;font-weight:900;padding:2px 7px;border-radius:999px;background:${divAlert.level === 'danger' ? 'rgba(239,68,68,0.25)' : 'rgba(245,158,11,0.22)'};color:${divAlert.level === 'danger' ? '#fca5a5' : '#fcd34d'};border:1px solid ${divAlert.level === 'danger' ? 'rgba(239,68,68,0.6)' : 'rgba(245,158,11,0.55)'};animation:pulse 1.5s infinite;">${divAlert.level === 'danger' ? '🚨 역행 급락' : '⚠️ 역행 주의'}</span>`
+                            const divBadge = (divAlert.active && levelStyle)
+                                ? `<span style="margin-left:6px;font-size:10px;font-weight:900;padding:2px 7px;border-radius:999px;background:${levelStyle.badgeBg};color:${levelStyle.tc};border:1px solid ${levelStyle.bd};animation:pulse 1.5s infinite;">${divAlert.badge || divAlert.title}</span>`
                                 : '';
-                            const cardBorder = divAlert.active
-                                ? (divAlert.level === 'danger' ? 'border: 1.5px solid rgba(239,68,68,0.65); box-shadow: 0 0 18px rgba(239,68,68,0.22);' : 'border: 1.5px solid rgba(245,158,11,0.6); box-shadow: 0 0 16px rgba(245,158,11,0.18);')
+                            const cardBorder = (divAlert.active && levelStyle)
+                                ? `border: 1.5px solid ${levelStyle.cardBd}; box-shadow: 0 0 18px ${levelStyle.glow};`
                                 : '';
                             const fmtPt = (v) => (v && v > 0) ? Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-';
                             const futuresStats = [

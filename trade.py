@@ -2465,25 +2465,27 @@ def get_nasdaq_futures_kr_intraday():
         return cached['data'] if cached else empty
 
 def _record_and_calc_futures_delta(now_ts, rate):
-    """최근 15분(900초) 이내 등락률 변화폭(%p)을 계산한다."""
+    """최근 15분(900초) 이내 고점 대비 낙폭(drop, <=0)과 저점 대비 반등폭(rise, >=0)을 계산한다."""
     global futures_rate_history
     cutoff = now_ts - 1200  # 20분 보존
     futures_rate_history = [(t, r) for t, r in futures_rate_history if t >= cutoff]
     if not futures_rate_history or (now_ts - futures_rate_history[-1][0]) >= 15:
         futures_rate_history.append((now_ts, rate))
 
-    # 현재 시점에서 15분 전 이내 가장 오래된 기준점과의 차이
     win_start = now_ts - 900
     in_win = [r for t, r in futures_rate_history if t >= win_start]
     if len(in_win) < 2:
-        return None
-    # 최근 15분 고점 대비 낙폭(갑작스러운 급락 포착에 가장 민감)
+        return None, None
     peak_15m = max(in_win[:-1])
-    return round(rate - peak_15m, 2)
+    trough_15m = min(in_win[:-1])
+    return round(rate - peak_15m, 2), round(rate - trough_15m, 2)
 
 
 def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
-    """[김도희] 국내 정규장(평일 09:00~15:30 KST) 중 코스피/코스닥 상승·횡보 시 나스닥 선물 급락 역행 감지."""
+    """[김도희] 국내 정규장(평일 09:00~15:30 KST) 양방향 실전 신호 판정:
+    1) 부분 매도 신호: 코스피 상승·횡보 + 나스닥 선물 하락 + 코스피 외국인 매도세
+    2) 재매수 신호: 코스피 하락·횡보 + 나스닥 선물 상승 + 코스피 외국인 매수세
+    """
     now_dt = datetime.now()
     hhmm = now_dt.hour * 100 + now_dt.minute
     is_kr_open = (now_dt.weekday() < 5) and (900 <= hhmm <= 1530)
@@ -2492,34 +2494,131 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
     q_rate = float(kosdaq_data.get('rate') or 0.0)
     nq_rate = float(nq_data.get('rate') or 0.0)
     nq_price = float(nq_data.get('price') or 0.0)
-    delta_15m = nq_data.get('delta_15m')
+    delta_drop = nq_data.get('delta_15m')
+    delta_rise = nq_data.get('delta_15m_rise')
 
-    # 국내 정규장 시간 & 코스피 또는 코스닥이 상승/횡보(-0.2% 이상) 유지 중일 때
-    kr_holding_up = (k_rate >= -0.2) or (q_rate >= -0.2)
-    is_danger = (nq_rate <= -1.2) or (delta_15m is not None and delta_15m <= -0.6)
-    is_warn = (nq_rate <= -0.7) or (delta_15m is not None and delta_15m <= -0.4)
+    # 코스피 외국인 실시간 수급 분석 (단위: 억원)
+    inv = kospi_data.get('investor') or {}
+    f_val = inv.get('foreign')
+    is_pre = bool(inv.get('is_pre_market'))
+    hist = [h.get('foreign') for h in (inv.get('history') or []) if h.get('foreign') is not None]
+    recent_f_delta = None
+    if not is_pre and f_val is not None and len(hist) >= 2:
+        base_f = hist[-4] if len(hist) >= 4 else hist[0]
+        recent_f_delta = f_val - base_f
 
-    active = bool(is_kr_open and nq_price > 0 and kr_holding_up and (is_danger or is_warn))
-    level = 'danger' if (active and is_danger) else ('warn' if active else 'none')
+    foreign_selling = (not is_pre) and (
+        (f_val is not None and f_val < 0)
+        or (recent_f_delta is not None and recent_f_delta <= -200)
+    )
+    foreign_buying = (not is_pre) and (
+        (f_val is not None and f_val > 0)
+        or (recent_f_delta is not None and recent_f_delta >= 200)
+    )
 
-    delta_txt = f" (최근 15분 고점 대비 {delta_15m:+.2f}%p)" if (delta_15m is not None and delta_15m <= -0.4) else ""
-    title = '🚨 나스닥 선물 급락 역행 경고' if level == 'danger' else '⚠️ 나스닥 선물 하락 역행 주의'
-    msg = (
-        f"국내 정규장(코스피 {k_rate:+.2f}% · 코스닥 {q_rate:+.2f}%)은 상승·횡보 중이나 "
-        f"나스닥 100 선물이 {nq_rate:+.2f}%{delta_txt} 급락하고 있습니다. 외국인 수급 이탈 및 하방 압력에 유의하세요."
-    ) if active else ''
+    if is_pre or f_val is None:
+        f_txt = '집계 전'
+    else:
+        f_sign = '+' if f_val > 0 else ''
+        f_txt = f"{f_sign}{int(round(f_val)):,}억"
+        if recent_f_delta is not None and abs(recent_f_delta) >= 100:
+            f_txt += f" (최근 {recent_f_delta:+.0f}억)"
 
-    return {
-        'active': active,
-        'level': level,
+    base_resp = {
+        'active': False,
+        'mode': 'none',
+        'level': 'none',
+        'badge': '',
+        'show_rebuy_btn': False,
         'is_kr_market_hours': is_kr_open,
         'nq_rate': nq_rate,
-        'delta_15m': delta_15m,
+        'delta_15m': delta_drop,
+        'delta_15m_rise': delta_rise,
         'kospi_rate': k_rate,
         'kosdaq_rate': q_rate,
-        'title': title,
-        'message': msg,
+        'kospi_foreign': f_val,
+        'title': '',
+        'message': '',
     }
+    if not (is_kr_open and nq_price > 0):
+        return base_resp
+
+    # 1) 부분 매도 / 하락 역행 체크
+    kr_holding_up = (k_rate >= -0.2) or (q_rate >= -0.2)
+    nq_drop_strong = (nq_rate <= -1.2) or (delta_drop is not None and delta_drop <= -0.6)
+    nq_drop_warn = (nq_rate <= -0.7) or (delta_drop is not None and delta_drop <= -0.4)
+
+    if nq_drop_strong or nq_drop_warn:
+        delta_txt = f" (15분 {delta_drop:+.2f}%p)" if (delta_drop is not None and delta_drop <= -0.4) else ""
+        if foreign_selling:
+            # 코스피가 상승·횡보든 이미 하락 전환됐든, 나스닥 하락 + 외국인 매도 동반 시 부분 매도 신호 유지
+            if kr_holding_up:
+                msg = (
+                    f"코스피({k_rate:+.2f}%)는 상승·횡보 중이나 나스닥 선물({nq_rate:+.2f}%{delta_txt}) 하락과 "
+                    f"코스피 외국인 매도({f_txt})가 동반됐습니다. 대형주(삼전·하이닉스) 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
+                )
+            elif k_rate <= -3.5:
+                msg = (
+                    f"코스피({k_rate:+.2f}%)·나스닥 선물({nq_rate:+.2f}%{delta_txt}) 동반 급락과 외국인 매도({f_txt})가 이어지고 있습니다. "
+                    f"이미 낙폭이 큰 구간이므로 바닥 추격 투매는 주의하고 손절선·비중 원칙에 따라 대응하세요."
+                )
+            else:
+                msg = (
+                    f"코스피({k_rate:+.2f}%) 하락과 함께 나스닥 선물({nq_rate:+.2f}%{delta_txt}) 하락·코스피 외국인 매도({f_txt})가 동반됐습니다. "
+                    f"추가 하락 대비 대형주 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
+                )
+            base_resp.update({
+                'active': True,
+                'mode': 'sell_warn',
+                'level': 'danger',
+                'badge': '🔴 부분 매도 검토',
+                'show_rebuy_btn': True,
+                'title': '🔴 부분 매도 검토 (나스닥 하락 + 외인 매도)',
+                'message': msg,
+            })
+            return base_resp
+        elif kr_holding_up:
+            base_resp.update({
+                'active': True,
+                'mode': 'sell_warn',
+                'level': 'warn',
+                'badge': '⚠️ 역행 주의',
+                'show_rebuy_btn': False,
+                'title': '⚠️ 나스닥 선물 하락 역행 주의 (외인 매도 미확인)',
+                'message': (
+                    f"코스피({k_rate:+.2f}%)는 상승·횡보 중이나 나스닥 선물이 {nq_rate:+.2f}%{delta_txt} 하락 중입니다. "
+                    f"현재 코스피 외국인은 {f_txt} 상태로, 외인 매도 전환 여부를 확인하며 신규 매수는 보류하세요."
+                ),
+            })
+            return base_resp
+
+    # 2) 재매수 / 반등 신호 체크 (코스피 등락 무관: 나스닥 상승 + 코스피 외국인 매수 동반 시)
+    nq_rising = (nq_rate >= 0.5) or (delta_rise is not None and delta_rise >= 0.4)
+
+    if nq_rising and foreign_buying:
+        rise_txt = f" (15분 {delta_rise:+.2f}%p)" if (delta_rise is not None and delta_rise >= 0.4) else ""
+        if k_rate >= 2.5:
+            buy_msg = (
+                f"코스피({k_rate:+.2f}%)·나스닥 선물({nq_rate:+.2f}%{rise_txt}) 동반 강세와 외국인 매수({f_txt})가 이어지고 있습니다. "
+                f"이미 지수가 많이 오른 구간이므로 재매수 시뮬의 목표 단가 이하인지 확인 후 대응하세요."
+            )
+        else:
+            buy_msg = (
+                f"코스피({k_rate:+.2f}%) 구간에서 나스닥 선물({nq_rate:+.2f}%{rise_txt}) 상승과 "
+                f"코스피 외국인 매수({f_txt})가 동반됐습니다. 재매수 시뮬의 목표 단가 이하인지 확인 후 분할 재매수를 검토하세요."
+            )
+        base_resp.update({
+            'active': True,
+            'mode': 'rebuy_opp',
+            'level': 'opportunity',
+            'badge': '🟢 재매수 검토',
+            'show_rebuy_btn': True,
+            'title': '🟢 재매수 검토 (나스닥 상승 + 외인 매수)',
+            'message': buy_msg,
+        })
+        return base_resp
+
+    return base_resp
 
 
 def get_nasdaq_futures_index():
@@ -2585,7 +2684,9 @@ def get_nasdaq_futures_index():
                 },
             })
             if price > 0:
-                result['delta_15m'] = _record_and_calc_futures_delta(now, rate)
+                d_drop, d_rise = _record_and_calc_futures_delta(now, rate)
+                result['delta_15m'] = d_drop
+                result['delta_15m_rise'] = d_rise
                 kr_intra = get_nasdaq_futures_kr_intraday()
                 # 한국 정규장 진행 중이면 실시간 현재가를 최신 끝점으로 보정
                 now_dt = datetime.now()
