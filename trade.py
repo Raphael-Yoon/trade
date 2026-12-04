@@ -2464,8 +2464,9 @@ def get_nasdaq_futures_kr_intraday():
         print(f"Error fetching NQ=F KR intraday: {e}")
         return cached['data'] if cached else empty
 
-# [김정음] 장중 신호용 시계열을 Gunicorn 워커 간 공유하기 위한 파일 저장소 (워커별 전역 변수 대신 사용)
-INTRADAY_SIGNAL_STORE = Path(tempfile.gettempdir()) / 'trade_intraday_signal_series.json'
+# [김정음] 장중 신호용 시계열을 Gunicorn 워커·signal_recorder.py 간 공유하기 위한 파일 저장소 (워커별 전역 변수 대신 사용)
+# 키별로 파일을 분리해(trade_intraday_signal_<키>.json) 서로 다른 시계열의 동시 쓰기 충돌을 막는다
+INTRADAY_SIGNAL_DIR = Path(tempfile.gettempdir())
 FOREIGN_FLOW_WINDOW_SEC = 600      # 외국인 '최근 흐름' 비교 구간 (10분)
 FOREIGN_FLOW_MIN_SPAN_SEC = 300    # 구간이 덜 찼을 때 최소 5분 이상 쌓여야 판정
 FOREIGN_FLOW_THRESHOLD = 300       # 최근 구간 순매수 변화 ±300억 이상일 때만 매수/매도로 판정
@@ -2473,25 +2474,24 @@ FOREIGN_FLOW_THRESHOLD = 300       # 최근 구간 순매수 변화 ±300억 이
 
 def _shared_series_update(key, now_ts, value, keep_sec, min_gap_sec=15, day_tag=None):
     """[김정음] 공유 파일에 (ts, value)를 추가하고 keep_sec 이내 시계열을 돌려준다.
-    day_tag가 바뀌면(영업일 변경) 해당 시계열을 초기화한다. 동시 쓰기 충돌 시 표본 1개가 빠질 수 있으나 판정에는 지장 없다."""
+    day_tag가 바뀌면(영업일 변경) 해당 시계열을 초기화한다. 같은 키를 여러 프로세스가 동시에 쓰면 표본 1개가 빠질 수 있으나 다음 틱에 복구된다."""
+    store_path = INTRADAY_SIGNAL_DIR / f'trade_intraday_signal_{key}.json'
     try:
-        store = json.loads(INTRADAY_SIGNAL_STORE.read_text(encoding='utf-8'))
-        if not isinstance(store, dict):
-            store = {}
+        entry = json.loads(store_path.read_text(encoding='utf-8'))
+        if not isinstance(entry, dict):
+            entry = {}
     except Exception:
-        store = {}
-    entry = store.get(key) or {}
+        entry = {}
     series = entry.get('series') or []
     if day_tag is not None and entry.get('day') != day_tag:
         series = []
     series = [(t, v) for t, v in series if t >= now_ts - keep_sec]
     if value is not None and (not series or now_ts - series[-1][0] >= min_gap_sec):
         series.append((now_ts, value))
-        store[key] = {'day': day_tag, 'series': series}
         try:
-            tmp = INTRADAY_SIGNAL_STORE.with_name(f"{INTRADAY_SIGNAL_STORE.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(store), encoding='utf-8')
-            os.replace(tmp, INTRADAY_SIGNAL_STORE)
+            tmp = store_path.with_name(f"{store_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({'day': day_tag, 'series': series}), encoding='utf-8')
+            os.replace(tmp, store_path)
         except Exception as e:
             print(f"[intraday signal store] write failed: {e}")
     return series
@@ -2588,6 +2588,10 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
     # 조사: 마지막 지수가 코스닥(받침 ㄱ)이면 '은', 코스피면 '는'
     holding_txt = '·'.join(holding) + ('은' if holding and holding[-1].startswith('코스닥') else '는')
 
+    # 재매수 판정용 (1번 블록에서도 참조)
+    nq_up = nq_rate >= 0.5
+    nq_rebound = delta_rise is not None and delta_rise >= 0.4
+
     # 1) 부분 매도 / 하락 역행 체크
     nq_drop_strong = (nq_rate <= -1.2) or (delta_drop is not None and delta_drop <= -0.6)
     nq_drop_warn = (nq_rate <= -0.7) or (delta_drop is not None and delta_drop <= -0.4)
@@ -2621,7 +2625,8 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
                 'message': msg,
             })
             return base_resp
-        else:
+        elif not (nq_rebound and foreign_buying):
+            # 나스닥이 아직 -0.7% 이하라도 15분 저점 대비 반등 + 외인 순매수면 ⚠️를 건너뛰고 아래 🟢 재매수 판정으로 넘긴다
             # ⚠️ 경고는 코스피·코스닥 등락과 무관하게 표시 (2026-12-04 매니저님 지시). 지수 상태에 따라 문구만 분기
             if kr_holding_up:
                 badge, title = '⚠️ 역행 주의', '⚠️ 나스닥 선물 하락 역행 주의 (외인 순매도 미확인)'
@@ -2641,8 +2646,6 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
             return base_resp
 
     # 2) 재매수 / 반등 신호 체크 (코스피 등락 무관: 나스닥 상승·반등 + 코스피 외국인 순매수 동반 시)
-    nq_up = nq_rate >= 0.5
-    nq_rebound = delta_rise is not None and delta_rise >= 0.4
 
     if (nq_up or nq_rebound) and foreign_buying:
         rise_txt = f", 15분 저점 대비 {delta_rise:+.2f}%p" if nq_rebound else ""
