@@ -325,6 +325,32 @@ def _init_sqlite():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_ov_daily_date ON tr_overseas_daily_history(date)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_ov_daily_symbol_date ON tr_overseas_daily_history(symbol, date)")
 
+    # [김정음/권보성] 장중 나스닥·외국인 양방향 신호 이력 (신호 전환 시점마다 1건, 30분 후·종가 사후 값 기록)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tr_market_signal_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_date TEXT,
+            signal_time TEXT,
+            mode TEXT,
+            level TEXT,
+            badge TEXT,
+            kospi_price REAL,
+            kospi_rate REAL,
+            kosdaq_rate REAL,
+            nq_rate REAL,
+            nq_drop_15m REAL,
+            nq_rise_15m REAL,
+            foreign_cum REAL,
+            foreign_recent REAL,
+            message TEXT,
+            kospi_rate_30m REAL,
+            nq_rate_30m REAL,
+            kospi_rate_close REAL,
+            created_at TEXT
+        )
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mkt_signal_date ON tr_market_signal_history(signal_date)")
+
     conn.commit()
     conn.close()
 
@@ -676,6 +702,32 @@ def _init_mysql():
     ''')
     create_index_if_not_exists("idx_ov_daily_date", "tr_overseas_daily_history", "date")
     create_index_if_not_exists("idx_ov_daily_symbol_date", "tr_overseas_daily_history", "symbol, date")
+
+    # [김정음/권보성] 장중 나스닥·외국인 양방향 신호 이력 (MySQL)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tr_market_signal_history (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            signal_date VARCHAR(10),
+            signal_time VARCHAR(8),
+            mode VARCHAR(20),
+            level VARCHAR(20),
+            badge VARCHAR(50),
+            kospi_price DOUBLE,
+            kospi_rate DOUBLE,
+            kosdaq_rate DOUBLE,
+            nq_rate DOUBLE,
+            nq_drop_15m DOUBLE,
+            nq_rise_15m DOUBLE,
+            foreign_cum DOUBLE,
+            foreign_recent DOUBLE,
+            message TEXT,
+            kospi_rate_30m DOUBLE,
+            nq_rate_30m DOUBLE,
+            kospi_rate_close DOUBLE,
+            created_at VARCHAR(50)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    ''')
+    create_index_if_not_exists("idx_mkt_signal_date", "tr_market_signal_history", "signal_date")
 
     conn.commit()
     conn.close()

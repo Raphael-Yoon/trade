@@ -11,6 +11,7 @@ if os.name == 'nt':
 from flask import Flask, render_template, jsonify, send_file, request, g, session, redirect, url_for
 from pathlib import Path
 import threading
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 import subprocess
@@ -2402,7 +2403,6 @@ def get_stock_investor_trend(ticker):
 
 futures_index_cache = {}
 futures_intraday_cache = {}  # {'NQcv1': {'data': {...}, 'ts': float}}
-futures_rate_history = []  # [(ts, rate), ...] 최근 20분 이내 나스닥 선물 등락률 이력
 
 
 def get_nasdaq_futures_kr_intraday():
@@ -2464,27 +2464,70 @@ def get_nasdaq_futures_kr_intraday():
         print(f"Error fetching NQ=F KR intraday: {e}")
         return cached['data'] if cached else empty
 
-def _record_and_calc_futures_delta(now_ts, rate):
-    """최근 15분(900초) 이내 고점 대비 낙폭(drop, <=0)과 저점 대비 반등폭(rise, >=0)을 계산한다."""
-    global futures_rate_history
-    cutoff = now_ts - 1200  # 20분 보존
-    futures_rate_history = [(t, r) for t, r in futures_rate_history if t >= cutoff]
-    if not futures_rate_history or (now_ts - futures_rate_history[-1][0]) >= 15:
-        futures_rate_history.append((now_ts, rate))
+# [김정음] 장중 신호용 시계열을 Gunicorn 워커 간 공유하기 위한 파일 저장소 (워커별 전역 변수 대신 사용)
+INTRADAY_SIGNAL_STORE = Path(tempfile.gettempdir()) / 'trade_intraday_signal_series.json'
+FOREIGN_FLOW_WINDOW_SEC = 600      # 외국인 '최근 흐름' 비교 구간 (10분)
+FOREIGN_FLOW_MIN_SPAN_SEC = 300    # 구간이 덜 찼을 때 최소 5분 이상 쌓여야 판정
+FOREIGN_FLOW_THRESHOLD = 300       # 최근 구간 순매수 변화 ±300억 이상일 때만 매수/매도로 판정
 
-    win_start = now_ts - 900
-    in_win = [r for t, r in futures_rate_history if t >= win_start]
-    if len(in_win) < 2:
+
+def _shared_series_update(key, now_ts, value, keep_sec, min_gap_sec=15, day_tag=None):
+    """[김정음] 공유 파일에 (ts, value)를 추가하고 keep_sec 이내 시계열을 돌려준다.
+    day_tag가 바뀌면(영업일 변경) 해당 시계열을 초기화한다. 동시 쓰기 충돌 시 표본 1개가 빠질 수 있으나 판정에는 지장 없다."""
+    try:
+        store = json.loads(INTRADAY_SIGNAL_STORE.read_text(encoding='utf-8'))
+        if not isinstance(store, dict):
+            store = {}
+    except Exception:
+        store = {}
+    entry = store.get(key) or {}
+    series = entry.get('series') or []
+    if day_tag is not None and entry.get('day') != day_tag:
+        series = []
+    series = [(t, v) for t, v in series if t >= now_ts - keep_sec]
+    if value is not None and (not series or now_ts - series[-1][0] >= min_gap_sec):
+        series.append((now_ts, value))
+        store[key] = {'day': day_tag, 'series': series}
+        try:
+            tmp = INTRADAY_SIGNAL_STORE.with_name(f"{INTRADAY_SIGNAL_STORE.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(store), encoding='utf-8')
+            os.replace(tmp, INTRADAY_SIGNAL_STORE)
+        except Exception as e:
+            print(f"[intraday signal store] write failed: {e}")
+    return series
+
+
+def _record_and_calc_futures_delta(now_ts, rate):
+    """최근 15분(900초) 이내 고점 대비 낙폭(drop, <=0)과 저점 대비 반등폭(rise, >=0)을 계산한다. (워커 공유 시계열)"""
+    series = _shared_series_update('NQ_RATE', now_ts, rate, keep_sec=1200)
+    in_win = [r for t, r in series if t >= now_ts - 900 and t < now_ts]
+    if not in_win:
         return None, None
-    peak_15m = max(in_win[:-1])
-    trough_15m = min(in_win[:-1])
-    return round(rate - peak_15m, 2), round(rate - trough_15m, 2)
+    return round(rate - max(in_win), 2), round(rate - min(in_win), 2)
+
+
+def _calc_recent_foreign_flow(now_ts, f_val, bizdate):
+    """[김정음] 코스피 외국인 누적 순매수(억원)의 최근 10분 변화량을 시간 기준으로 계산한다.
+    반환: (delta_억원 또는 None, 실제 비교 구간 분). 표본이 5분 미만이면 None(판정 보류)."""
+    series = _shared_series_update('KOSPI_FOREIGN', now_ts, f_val,
+                                   keep_sec=FOREIGN_FLOW_WINDOW_SEC + 300, day_tag=bizdate)
+    if f_val is None or not series:
+        return None, 0
+    target = now_ts - FOREIGN_FLOW_WINDOW_SEC
+    older = [(t, v) for t, v in series if t <= target]
+    base_t, base_v = older[-1] if older else series[0]
+    span = now_ts - base_t
+    if span < FOREIGN_FLOW_MIN_SPAN_SEC:
+        return None, 0
+    return f_val - base_v, int(round(span / 60))
 
 
 def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
-    """[김도희] 국내 정규장(평일 09:00~15:30 KST) 양방향 실전 신호 판정:
-    1) 부분 매도 신호: 코스피 상승·횡보 + 나스닥 선물 하락 + 코스피 외국인 매도세
-    2) 재매수 신호: 코스피 하락·횡보 + 나스닥 선물 상승 + 코스피 외국인 매수세
+    """[김도희] 국내 정규장(평일 09:00~15:30 KST) 양방향 실전 신호 판정.
+    외국인 매수/매도는 누적 부호가 아니라 '최근 10분 순매수 변화'(±300억 이상)로 판정한다.
+    1) 부분 매도 검토: 나스닥 선물 하락 + 코스피 외국인 최근 순매도 (코스피 등락 무관, 문구만 분기)
+    2) 역행·동반 하락 주의: 나스닥 선물 하락 + 외국인 순매도 미확인 (코스피·코스닥 등락 무관, 문구만 분기)
+    3) 재매수 검토: 나스닥 선물 상승 또는 15분 저점 대비 반등 + 코스피 외국인 최근 순매수 (코스피 등락 무관)
     """
     now_dt = datetime.now()
     hhmm = now_dt.hour * 100 + now_dt.minute
@@ -2497,32 +2540,23 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
     delta_drop = nq_data.get('delta_15m')
     delta_rise = nq_data.get('delta_15m_rise')
 
-    # 코스피 외국인 실시간 수급 분석 (단위: 억원)
+    # 코스피 외국인 실시간 수급 (단위: 억원, 당일 누적)
     inv = kospi_data.get('investor') or {}
     f_val = inv.get('foreign')
     is_pre = bool(inv.get('is_pre_market'))
-    hist = [h.get('foreign') for h in (inv.get('history') or []) if h.get('foreign') is not None]
-    recent_f_delta = None
-    if not is_pre and f_val is not None and len(hist) >= 2:
-        base_f = hist[-4] if len(hist) >= 4 else hist[0]
-        recent_f_delta = f_val - base_f
+    recent_f_delta, span_min = (None, 0)
+    if is_kr_open and not is_pre and f_val is not None:
+        recent_f_delta, span_min = _calc_recent_foreign_flow(time.time(), f_val, inv.get('bizdate'))
 
-    foreign_selling = (not is_pre) and (
-        (f_val is not None and f_val < 0)
-        or (recent_f_delta is not None and recent_f_delta <= -200)
-    )
-    foreign_buying = (not is_pre) and (
-        (f_val is not None and f_val > 0)
-        or (recent_f_delta is not None and recent_f_delta >= 200)
-    )
+    foreign_selling = recent_f_delta is not None and recent_f_delta <= -FOREIGN_FLOW_THRESHOLD
+    foreign_buying = recent_f_delta is not None and recent_f_delta >= FOREIGN_FLOW_THRESHOLD
 
     if is_pre or f_val is None:
         f_txt = '집계 전'
+    elif recent_f_delta is None:
+        f_txt = f"최근 흐름 집계 중 (누적 {int(round(f_val)):+,}억)"
     else:
-        f_sign = '+' if f_val > 0 else ''
-        f_txt = f"{f_sign}{int(round(f_val)):,}억"
-        if recent_f_delta is not None and abs(recent_f_delta) >= 100:
-            f_txt += f" (최근 {recent_f_delta:+.0f}억)"
+        f_txt = f"최근 {span_min}분 {int(round(recent_f_delta)):+,}억, 누적 {int(round(f_val)):+,}억"
 
     base_resp = {
         'active': False,
@@ -2537,34 +2571,44 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
         'kospi_rate': k_rate,
         'kosdaq_rate': q_rate,
         'kospi_foreign': f_val,
+        'kospi_foreign_recent': recent_f_delta,
         'title': '',
         'message': '',
     }
     if not (is_kr_open and nq_price > 0):
         return base_resp
 
+    # 상승·횡보(-0.2% 이상) 중인 지수만 문구에 표기
+    holding = []
+    if k_rate >= -0.2:
+        holding.append(f"코스피({k_rate:+.2f}%)")
+    if q_rate >= -0.2:
+        holding.append(f"코스닥({q_rate:+.2f}%)")
+    kr_holding_up = bool(holding)
+    # 조사: 마지막 지수가 코스닥(받침 ㄱ)이면 '은', 코스피면 '는'
+    holding_txt = '·'.join(holding) + ('은' if holding and holding[-1].startswith('코스닥') else '는')
+
     # 1) 부분 매도 / 하락 역행 체크
-    kr_holding_up = (k_rate >= -0.2) or (q_rate >= -0.2)
     nq_drop_strong = (nq_rate <= -1.2) or (delta_drop is not None and delta_drop <= -0.6)
     nq_drop_warn = (nq_rate <= -0.7) or (delta_drop is not None and delta_drop <= -0.4)
 
     if nq_drop_strong or nq_drop_warn:
-        delta_txt = f" (15분 {delta_drop:+.2f}%p)" if (delta_drop is not None and delta_drop <= -0.4) else ""
+        delta_txt = f", 15분 고점 대비 {delta_drop:+.2f}%p" if (delta_drop is not None and delta_drop <= -0.4) else ""
+        nq_txt = f"나스닥 선물({nq_rate:+.2f}%{delta_txt})"
         if foreign_selling:
-            # 코스피가 상승·횡보든 이미 하락 전환됐든, 나스닥 하락 + 외국인 매도 동반 시 부분 매도 신호 유지
             if kr_holding_up:
                 msg = (
-                    f"코스피({k_rate:+.2f}%)는 상승·횡보 중이나 나스닥 선물({nq_rate:+.2f}%{delta_txt}) 하락과 "
-                    f"코스피 외국인 매도({f_txt})가 동반됐습니다. 대형주(삼전·하이닉스) 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
+                    f"{holding_txt} 상승·횡보 중이나 {nq_txt} 하락과 "
+                    f"코스피 외국인 순매도({f_txt})가 동반됐습니다. 대형주(삼전·하이닉스) 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
                 )
             elif k_rate <= -3.5:
                 msg = (
-                    f"코스피({k_rate:+.2f}%)·나스닥 선물({nq_rate:+.2f}%{delta_txt}) 동반 급락과 외국인 매도({f_txt})가 이어지고 있습니다. "
+                    f"코스피({k_rate:+.2f}%)·{nq_txt} 동반 급락과 외국인 순매도({f_txt})가 이어지고 있습니다. "
                     f"이미 낙폭이 큰 구간이므로 바닥 추격 투매는 주의하고 손절선·비중 원칙에 따라 대응하세요."
                 )
             else:
                 msg = (
-                    f"코스피({k_rate:+.2f}%) 하락과 함께 나스닥 선물({nq_rate:+.2f}%{delta_txt}) 하락·코스피 외국인 매도({f_txt})가 동반됐습니다. "
+                    f"코스피({k_rate:+.2f}%) 하락과 함께 {nq_txt} 하락·코스피 외국인 순매도({f_txt})가 동반됐습니다. "
                     f"추가 하락 대비 대형주 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
                 )
             base_resp.update({
@@ -2573,39 +2617,46 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
                 'level': 'danger',
                 'badge': '🔴 부분 매도 검토',
                 'show_rebuy_btn': True,
-                'title': '🔴 부분 매도 검토 (나스닥 하락 + 외인 매도)',
+                'title': '🔴 부분 매도 검토 (나스닥 하락 + 외인 순매도)',
                 'message': msg,
             })
             return base_resp
-        elif kr_holding_up:
+        else:
+            # ⚠️ 경고는 코스피·코스닥 등락과 무관하게 표시 (2026-12-04 매니저님 지시). 지수 상태에 따라 문구만 분기
+            if kr_holding_up:
+                badge, title = '⚠️ 역행 주의', '⚠️ 나스닥 선물 하락 역행 주의 (외인 순매도 미확인)'
+                head = f"{holding_txt} 상승·횡보 중이나 {nq_txt}이 하락 중입니다. "
+            else:
+                badge, title = '⚠️ 동반 하락 주의', '⚠️ 나스닥 선물·국내 지수 동반 하락 주의 (외인 순매도 미확인)'
+                head = f"코스피({k_rate:+.2f}%)·코스닥({q_rate:+.2f}%)이 {nq_txt}과 함께 하락 중입니다. "
             base_resp.update({
                 'active': True,
                 'mode': 'sell_warn',
                 'level': 'warn',
-                'badge': '⚠️ 역행 주의',
+                'badge': badge,
                 'show_rebuy_btn': False,
-                'title': '⚠️ 나스닥 선물 하락 역행 주의 (외인 매도 미확인)',
-                'message': (
-                    f"코스피({k_rate:+.2f}%)는 상승·횡보 중이나 나스닥 선물이 {nq_rate:+.2f}%{delta_txt} 하락 중입니다. "
-                    f"현재 코스피 외국인은 {f_txt} 상태로, 외인 매도 전환 여부를 확인하며 신규 매수는 보류하세요."
-                ),
+                'title': title,
+                'message': head + f"코스피 외국인은 {f_txt} 상태로, 순매도 전환 여부를 확인하며 신규 매수는 보류하세요.",
             })
             return base_resp
 
-    # 2) 재매수 / 반등 신호 체크 (코스피 등락 무관: 나스닥 상승 + 코스피 외국인 매수 동반 시)
-    nq_rising = (nq_rate >= 0.5) or (delta_rise is not None and delta_rise >= 0.4)
+    # 2) 재매수 / 반등 신호 체크 (코스피 등락 무관: 나스닥 상승·반등 + 코스피 외국인 순매수 동반 시)
+    nq_up = nq_rate >= 0.5
+    nq_rebound = delta_rise is not None and delta_rise >= 0.4
 
-    if nq_rising and foreign_buying:
-        rise_txt = f" (15분 {delta_rise:+.2f}%p)" if (delta_rise is not None and delta_rise >= 0.4) else ""
+    if (nq_up or nq_rebound) and foreign_buying:
+        rise_txt = f", 15분 저점 대비 {delta_rise:+.2f}%p" if nq_rebound else ""
+        nq_word = '상승' if nq_up else '반등'
+        nq_txt = f"나스닥 선물({nq_rate:+.2f}%{rise_txt})"
         if k_rate >= 2.5:
             buy_msg = (
-                f"코스피({k_rate:+.2f}%)·나스닥 선물({nq_rate:+.2f}%{rise_txt}) 동반 강세와 외국인 매수({f_txt})가 이어지고 있습니다. "
+                f"코스피({k_rate:+.2f}%)·{nq_txt} 동반 강세와 외국인 순매수({f_txt})가 이어지고 있습니다. "
                 f"이미 지수가 많이 오른 구간이므로 재매수 시뮬의 목표 단가 이하인지 확인 후 대응하세요."
             )
         else:
             buy_msg = (
-                f"코스피({k_rate:+.2f}%) 구간에서 나스닥 선물({nq_rate:+.2f}%{rise_txt}) 상승과 "
-                f"코스피 외국인 매수({f_txt})가 동반됐습니다. 재매수 시뮬의 목표 단가 이하인지 확인 후 분할 재매수를 검토하세요."
+                f"코스피({k_rate:+.2f}%) 구간에서 {nq_txt} {nq_word}과 "
+                f"코스피 외국인 순매수({f_txt})가 동반됐습니다. 재매수 시뮬의 목표 단가 이하인지 확인 후 분할 재매수를 검토하세요."
             )
         base_resp.update({
             'active': True,
@@ -2613,12 +2664,74 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
             'level': 'opportunity',
             'badge': '🟢 재매수 검토',
             'show_rebuy_btn': True,
-            'title': '🟢 재매수 검토 (나스닥 상승 + 외인 매수)',
+            'title': f'🟢 재매수 검토 (나스닥 {nq_word} + 외인 순매수)',
             'message': buy_msg,
         })
         return base_resp
 
     return base_resp
+
+
+_signal_record_last_check = {'ts': 0.0}
+
+
+def _record_market_signal(db, alert, kospi_data):
+    """[김정음/권보성] 장중 양방향 신호를 tr_market_signal_history에 기록한다.
+    - 정규장(09:00~15:30) 중 신호(배지)가 바뀔 때만 1건 추가. 신호가 꺼지면 mode='none' 종료 행을 남긴다.
+    - 신호 발생 30~40분 뒤 호출 시 kospi_rate_30m·nq_rate_30m, 15:30 이후 호출 시 kospi_rate_close를 채운다.
+    - 호출은 signal_recorder.py(평일 08:58 crontab, 20초 간격)만 담당하므로 화면 열림 여부와 무관하게 기록된다."""
+    now_ts = time.time()
+    if now_ts - _signal_record_last_check['ts'] < 10:  # 워커당 10초에 1회만 DB 확인
+        return
+    _signal_record_last_check['ts'] = now_ts
+    now_dt = datetime.now()
+    if now_dt.weekday() >= 5:
+        return
+    hhmm = now_dt.hour * 100 + now_dt.minute
+    today = now_dt.strftime('%Y-%m-%d')
+    inv = kospi_data.get('investor') or {}
+    bizdate = inv.get('bizdate')
+    if bizdate and bizdate != now_dt.strftime('%Y%m%d'):
+        return  # 휴장일(지난 영업일 데이터)에는 기록하지 않음
+    k_rate = alert.get('kospi_rate')
+    try:
+        cur = db.cursor()
+        if 900 <= hhmm <= 1530:
+            cur.execute(
+                "SELECT mode, badge FROM tr_market_signal_history WHERE signal_date = ? ORDER BY id DESC LIMIT 1",
+                (today,))
+            last = cur.fetchone()
+            last_badge = (last['badge'] if last else None) or ''
+            last_mode = (last['mode'] if last else None) or 'none'
+            cur_badge = alert.get('badge') or ''
+            cur_mode = alert.get('mode') or 'none'
+            changed = (cur_badge != last_badge) and not (cur_mode == 'none' and last_mode == 'none')
+            if changed:
+                cur.execute(
+                    "INSERT INTO tr_market_signal_history (signal_date, signal_time, mode, level, badge, kospi_price, kospi_rate, "
+                    "kosdaq_rate, nq_rate, nq_drop_15m, nq_rise_15m, foreign_cum, foreign_recent, message, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (today, now_dt.strftime('%H:%M:%S'), cur_mode, alert.get('level') or 'none', cur_badge,
+                     float(kospi_data.get('price') or 0), k_rate, alert.get('kosdaq_rate'), alert.get('nq_rate'),
+                     alert.get('delta_15m'), alert.get('delta_15m_rise'), alert.get('kospi_foreign'),
+                     alert.get('kospi_foreign_recent'), alert.get('message') or '',
+                     now_dt.strftime('%Y-%m-%d %H:%M:%S')))
+            # 30분 후 사후 값: 신호 발생 30~40분 뒤에 관측된 경우만 기록 (그 외 시각은 비워 둠)
+            t_lo = (now_dt - timedelta(minutes=40)).strftime('%H:%M:%S')
+            t_hi = (now_dt - timedelta(minutes=30)).strftime('%H:%M:%S')
+            cur.execute(
+                "UPDATE tr_market_signal_history SET kospi_rate_30m = ?, nq_rate_30m = ? "
+                "WHERE signal_date = ? AND mode <> 'none' AND kospi_rate_30m IS NULL "
+                "AND signal_time >= ? AND signal_time <= ?",
+                (k_rate, alert.get('nq_rate'), today, t_lo, t_hi))
+        elif hhmm > 1530:
+            cur.execute(
+                "UPDATE tr_market_signal_history SET kospi_rate_close = ? "
+                "WHERE signal_date = ? AND mode <> 'none' AND kospi_rate_close IS NULL",
+                (k_rate, today))
+        db.commit()
+    except Exception as e:
+        print(f"[signal history] record failed: {e}")
 
 
 def get_nasdaq_futures_index():
