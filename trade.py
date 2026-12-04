@@ -2400,14 +2400,222 @@ def get_stock_investor_trend(ticker):
     return empty
 
 
+futures_index_cache = {}
+futures_intraday_cache = {}  # {'NQcv1': {'data': {...}, 'ts': float}}
+futures_rate_history = []  # [(ts, rate), ...] 최근 20분 이내 나스닥 선물 등락률 이력
+
+
+def get_nasdaq_futures_kr_intraday():
+    """[김도희] Yahoo Finance 5분봉(NQ=F)에서 가장 최근 한국 정규장(09:00~15:30 KST) 구간만 추출한다. (60초 캐시)"""
+    now = time.time()
+    cached = futures_intraday_cache.get('NQcv1')
+    if cached and now - cached['ts'] < 60:
+        return dict(cached['data'])
+
+    empty = {'date': '', 'open_0900': 0.0, 'points': []}
+    try:
+        from datetime import timezone
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        res = requests.get(
+            'https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=5m&range=5d',
+            headers=headers,
+            timeout=5
+        )
+        if res.status_code != 200:
+            return cached['data'] if cached else empty
+        chart = (res.json().get('chart') or {}).get('result') or []
+        if not chart:
+            return cached['data'] if cached else empty
+
+        d0 = chart[0]
+        ts_list = d0.get('timestamp') or []
+        quotes = ((d0.get('indicators') or {}).get('quote') or [{}])[0]
+        closes = quotes.get('close') or []
+
+        kst = timezone(timedelta(hours=9))
+        by_date = {}
+        for ts, c in zip(ts_list, closes):
+            if c is None:
+                continue
+            dt_kst = datetime.fromtimestamp(ts, kst)
+            hhmm = dt_kst.hour * 100 + dt_kst.minute
+            if 900 <= hhmm <= 1530:
+                d_str = dt_kst.strftime('%Y-%m-%d')
+                min_from_open = (dt_kst.hour * 60 + dt_kst.minute) - 540  # 09:00 = 0, 15:30 = 390
+                by_date.setdefault(d_str, []).append({
+                    'm': min_from_open,
+                    'p': round(float(c), 2),
+                    't': dt_kst.strftime('%H:%M'),
+                })
+
+        if not by_date:
+            return cached['data'] if cached else empty
+
+        latest_date = sorted(by_date.keys())[-1]
+        pts = sorted(by_date[latest_date], key=lambda x: x['m'])
+        data = {
+            'date': latest_date,
+            'open_0900': pts[0]['p'] if pts else 0.0,
+            'points': pts,
+        }
+        futures_intraday_cache['NQcv1'] = {'data': data, 'ts': now}
+        return dict(data)
+    except Exception as e:
+        print(f"Error fetching NQ=F KR intraday: {e}")
+        return cached['data'] if cached else empty
+
+def _record_and_calc_futures_delta(now_ts, rate):
+    """최근 15분(900초) 이내 등락률 변화폭(%p)을 계산한다."""
+    global futures_rate_history
+    cutoff = now_ts - 1200  # 20분 보존
+    futures_rate_history = [(t, r) for t, r in futures_rate_history if t >= cutoff]
+    if not futures_rate_history or (now_ts - futures_rate_history[-1][0]) >= 15:
+        futures_rate_history.append((now_ts, rate))
+
+    # 현재 시점에서 15분 전 이내 가장 오래된 기준점과의 차이
+    win_start = now_ts - 900
+    in_win = [r for t, r in futures_rate_history if t >= win_start]
+    if len(in_win) < 2:
+        return None
+    # 최근 15분 고점 대비 낙폭(갑작스러운 급락 포착에 가장 민감)
+    peak_15m = max(in_win[:-1])
+    return round(rate - peak_15m, 2)
+
+
+def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
+    """[김도희] 국내 정규장(평일 09:00~15:30 KST) 중 코스피/코스닥 상승·횡보 시 나스닥 선물 급락 역행 감지."""
+    now_dt = datetime.now()
+    hhmm = now_dt.hour * 100 + now_dt.minute
+    is_kr_open = (now_dt.weekday() < 5) and (900 <= hhmm <= 1530)
+
+    k_rate = float(kospi_data.get('rate') or 0.0)
+    q_rate = float(kosdaq_data.get('rate') or 0.0)
+    nq_rate = float(nq_data.get('rate') or 0.0)
+    nq_price = float(nq_data.get('price') or 0.0)
+    delta_15m = nq_data.get('delta_15m')
+
+    # 국내 정규장 시간 & 코스피 또는 코스닥이 상승/횡보(-0.2% 이상) 유지 중일 때
+    kr_holding_up = (k_rate >= -0.2) or (q_rate >= -0.2)
+    is_danger = (nq_rate <= -1.2) or (delta_15m is not None and delta_15m <= -0.6)
+    is_warn = (nq_rate <= -0.7) or (delta_15m is not None and delta_15m <= -0.4)
+
+    active = bool(is_kr_open and nq_price > 0 and kr_holding_up and (is_danger or is_warn))
+    level = 'danger' if (active and is_danger) else ('warn' if active else 'none')
+
+    delta_txt = f" (최근 15분 고점 대비 {delta_15m:+.2f}%p)" if (delta_15m is not None and delta_15m <= -0.4) else ""
+    title = '🚨 나스닥 선물 급락 역행 경고' if level == 'danger' else '⚠️ 나스닥 선물 하락 역행 주의'
+    msg = (
+        f"국내 정규장(코스피 {k_rate:+.2f}% · 코스닥 {q_rate:+.2f}%)은 상승·횡보 중이나 "
+        f"나스닥 100 선물이 {nq_rate:+.2f}%{delta_txt} 급락하고 있습니다. 외국인 수급 이탈 및 하방 압력에 유의하세요."
+    ) if active else ''
+
+    return {
+        'active': active,
+        'level': level,
+        'is_kr_market_hours': is_kr_open,
+        'nq_rate': nq_rate,
+        'delta_15m': delta_15m,
+        'kospi_rate': k_rate,
+        'kosdaq_rate': q_rate,
+        'title': title,
+        'message': msg,
+    }
+
+
+def get_nasdaq_futures_index():
+    """[김정음] 네이버 해외선물 API에서 CME 나스닥 100 선물(NQcv1) 실시간 시세 및 차트 정보를 조회합니다. (15초 캐시)"""
+    now = time.time()
+    cached = futures_index_cache.get('NQcv1')
+    if cached and now - cached['ts'] < 15:
+        return dict(cached['data'])
+
+    default_charts = {
+        'day': 'https://financial-vn.pstatic.net/chart/mobile/world/candle/day/NQcv1_end.png',
+        'week': 'https://financial-vn.pstatic.net/chart/mobile/world/candle/week/NQcv1_end.png',
+        'month': 'https://financial-vn.pstatic.net/chart/mobile/world/candle/month/NQcv1_end.png',
+    }
+    result = {
+        'name': '나스닥 100 선물',
+        'code': 'NQcv1',
+        'is_futures': True,
+        'price': 0.0,
+        'change': 0.0,
+        'rate': 0.0,
+        'market_status': '',
+        'open_price': 0.0,
+        'high_price': 0.0,
+        'low_price': 0.0,
+        'chart_url': 'https://financial-vn.pstatic.net/chart/mobile/world/day/NQcv1_end.png',
+        'charts': default_charts,
+        'investor': None,
+    }
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0'}
+        res = requests.get('https://api.stock.naver.com/futures/NQcv1/basic', headers=headers, timeout=5)
+        if res.status_code == 200:
+            d = res.json()
+            def _f(v):
+                try:
+                    return float(str(v).replace(',', '').strip())
+                except Exception:
+                    return 0.0
+            price = _f(d.get('closePriceRaw') or d.get('closePrice') or 0)
+            change = _f(d.get('compareToPreviousClosePriceRaw') or d.get('compareToPreviousClosePrice') or 0)
+            rate = _f(d.get('fluctuationsRatio') or 0)
+            # compareToPreviousPrice.name == 'FALLING'일 때 부호 일관성 보정
+            cmp_name = ((d.get('compareToPreviousPrice') or {}).get('name') or '').upper()
+            if cmp_name == 'FALLING' and change > 0:
+                change = -change
+            if cmp_name == 'FALLING' and rate > 0:
+                rate = -rate
+            charts = d.get('imageCharts') or {}
+            result.update({
+                'price': price,
+                'change': change,
+                'rate': rate,
+                'market_status': d.get('marketStatus') or '',
+                'open_price': _f(d.get('openPriceRaw') or 0),
+                'high_price': _f(d.get('highPriceRaw') or 0),
+                'low_price': _f(d.get('lowPriceRaw') or 0),
+                'chart_url': charts.get('day') or result['chart_url'],
+                'charts': {
+                    'day': charts.get('candleDay') or default_charts['day'],
+                    'week': charts.get('candleWeek') or default_charts['week'],
+                    'month': charts.get('candleMonth') or default_charts['month'],
+                },
+            })
+            if price > 0:
+                result['delta_15m'] = _record_and_calc_futures_delta(now, rate)
+                kr_intra = get_nasdaq_futures_kr_intraday()
+                # 한국 정규장 진행 중이면 실시간 현재가를 최신 끝점으로 보정
+                now_dt = datetime.now()
+                hhmm = now_dt.hour * 100 + now_dt.minute
+                if now_dt.weekday() < 5 and 900 <= hhmm <= 1530 and kr_intra.get('date') == now_dt.strftime('%Y-%m-%d'):
+                    cur_m = (now_dt.hour * 60 + now_dt.minute) - 540
+                    pts = list(kr_intra.get('points') or [])
+                    if not pts or cur_m > pts[-1]['m']:
+                        pts.append({'m': cur_m, 'p': round(price, 2), 't': now_dt.strftime('%H:%M')})
+                    else:
+                        pts[-1] = {'m': pts[-1]['m'], 'p': round(price, 2), 't': now_dt.strftime('%H:%M')}
+                    kr_intra['points'] = pts
+                result['kr_intraday'] = kr_intra
+                futures_index_cache['NQcv1'] = {'data': dict(result), 'ts': now}
+    except Exception as e:
+        print(f"Error fetching Nasdaq futures NQcv1: {e}")
+    return result
+
+
 @app.route('/api/market/indices', methods=['GET'])
 def get_market_indices_api():
-    """[김정음] 주요 시장 지수를 반환합니다."""
+    """[김정음] 주요 시장 지수(코스피, 코스닥, 나스닥 100 선물) 및 정규장 역행 급락 경고를 반환합니다."""
     indices = []
     for ticker in ['KOSPI', 'KOSDAQ']:
         data = get_market_index(ticker)
         data['investor'] = get_market_investor_trend(ticker)
         indices.append(data)
+    nq = get_nasdaq_futures_index()
+    nq['divergence_alert'] = _evaluate_nasdaq_divergence(indices[0], indices[1], nq)
+    indices.append(nq)
     return jsonify(indices)
 
 @app.route('/api/my_stocks', methods=['GET'])
