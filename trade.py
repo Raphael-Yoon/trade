@@ -5463,4 +5463,4 @@ if __name__ == '__main__':
     scheduler_thread = threading.Thread(target=auto_snapshot_scheduler, daemon=True)
     scheduler_thread.start()
     
-    app.run(debug=False, threaded=True, host='0.0.0.0', port=5000)
+    app.run(debug=False, threaded=True, host='0.0.0.0', port=5002)
