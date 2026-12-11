@@ -1564,23 +1564,108 @@ ASSET_REPORT_OUTPUTS_DIR = Path(__file__).resolve().parent / 'asset_report' / 'o
 _ASSET_REPORT_FILE_RE = re.compile(r'^asset_report_(\d{4}_\d{2})\.html$')
 
 
+def _list_asset_report_months():
+    """outputs 디렉토리에 존재하는 월별 자산 보고서 목록([(ym, Path), ...], 최신순)을 반환한다."""
+    if not ASSET_REPORT_OUTPUTS_DIR.is_dir():
+        return []
+    items = []
+    for p in ASSET_REPORT_OUTPUTS_DIR.iterdir():
+        if not p.is_file():
+            continue
+        m = _ASSET_REPORT_FILE_RE.match(p.name)
+        if m:
+            items.append((m.group(1), p))
+    items.sort(key=lambda x: x[0], reverse=True)
+    return items
+
+
 def _resolve_asset_report_path(ym=None):
     """월별 자산 보고서 HTML 경로를 검증해 반환한다 (ym 생략 시 최신 파일)."""
-    if not ASSET_REPORT_OUTPUTS_DIR.is_dir():
+    items = _list_asset_report_months()
+    if not items:
         return None
     if ym is not None:
         if not re.fullmatch(r'\d{4}_\d{2}', ym):
             return None
-        candidate = ASSET_REPORT_OUTPUTS_DIR / f'asset_report_{ym}.html'
-        return candidate if candidate.is_file() else None
-    candidates = [
-        p for p in ASSET_REPORT_OUTPUTS_DIR.iterdir()
-        if p.is_file() and _ASSET_REPORT_FILE_RE.match(p.name)
-    ]
-    if not candidates:
+        for item_ym, p in items:
+            if item_ym == ym:
+                return p
         return None
-    candidates.sort(key=lambda p: p.name, reverse=True)
-    return candidates[0]
+    return items[0][1]
+
+
+def _inject_asset_report_month_bar(html_text, active_ym, available_months):
+    """월별 보고서 HTML 상단에 월 전환 네비게이션 바를 주입한다 (원본 HTML 파일 무수정)."""
+    if not available_months:
+        return html_text
+
+    def _fmt_ym(ym_str):
+        y, m = ym_str.split('_')
+        return f"{y}년 {int(m)}월"
+
+    if len(available_months) <= 8:
+        controls_html = "".join(
+            f'<a href="/asset-report/{ym_val}" class="ar-month-pill{" active" if ym_val == active_ym else ""}">{_fmt_ym(ym_val)}</a>'
+            for ym_val in available_months
+        )
+    else:
+        options_html = "".join(
+            f'<option value="{ym_val}"{" selected" if ym_val == active_ym else ""}>{_fmt_ym(ym_val)}</option>'
+            for ym_val in available_months
+        )
+        controls_html = f'<select class="ar-month-select" onchange="if(this.value)location.href=\'/asset-report/\'+this.value;">{options_html}</select>'
+
+    style_block = """
+<style id="ar-month-bar-style">
+body { flex-direction: column !important; gap: 10px !important; padding: 12px 20px !important; }
+.deck-container { max-height: calc(95vh - 52px) !important; }
+.ar-month-bar {
+  width: 100%; max-width: 1460px; display: flex; justify-content: space-between;
+  align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 16px;
+  border-radius: 12px; background: rgba(15, 21, 35, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+.ar-month-left { display: flex; align-items: center; gap: 12px; font-size: 13.5px; color: #94a3b8; font-weight: 600; }
+.ar-home-btn {
+  text-decoration: none; color: #f1f5f9; background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12); padding: 5px 12px; border-radius: 8px;
+  font-size: 13px; font-weight: 600;
+}
+.ar-home-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.ar-month-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ar-month-pill {
+  text-decoration: none; color: #94a3b8; background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1); padding: 5px 13px; border-radius: 999px;
+  font-size: 13.5px; font-weight: 600; transition: all 0.15s ease;
+}
+.ar-month-pill:hover { color: #fff; background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); }
+.ar-month-pill.active {
+  color: #10b981; background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.45); font-weight: 800;
+}
+.ar-month-select {
+  background: #0f1523; color: #f1f5f9; border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px; padding: 5px 12px; font-size: 13.5px; font-weight: 600;
+}
+@media print { .ar-month-bar { display: none !important; } }
+</style>"""
+
+    bar_html = f"""
+<div class="ar-month-bar no-print">
+  <div class="ar-month-left">
+    <a href="/" class="ar-home-btn">← 커피하우스</a>
+    <span>📊 월별 자산보고서</span>
+  </div>
+  <div class="ar-month-pills">
+    {controls_html}
+  </div>
+</div>"""
+
+    if '</head>' in html_text:
+        html_text = html_text.replace('</head>', f'{style_block}\n</head>', 1)
+    if '<body>' in html_text:
+        html_text = html_text.replace('<body>', f'<body>\n{bar_html}', 1)
+    return html_text
 
 
 @app.route('/')
@@ -1596,7 +1681,11 @@ def view_asset_report(ym=None):
     report_path = _resolve_asset_report_path(ym)
     if not report_path:
         return "생성된 자산 보고서가 없습니다.", 404
-    return send_file(report_path, mimetype='text/html')
+    m = _ASSET_REPORT_FILE_RE.match(report_path.name)
+    active_ym = m.group(1) if m else (ym or '')
+    available_months = [item_ym for item_ym, _ in _list_asset_report_months()]
+    html_text = report_path.read_text(encoding='utf-8')
+    return _inject_asset_report_month_bar(html_text, active_ym, available_months), 200, {'Content-Type': 'text/html; charset=utf-8'}
 
 @app.route('/api/collect', methods=['POST'])
 def start_collection():
@@ -2406,16 +2495,66 @@ futures_intraday_cache = {}  # {'NQcv1': {'data': {...}, 'ts': float}}
 
 
 def get_nasdaq_futures_kr_intraday():
-    """[김도희] Yahoo Finance 5분봉(NQ=F)에서 가장 최근 한국 정규장(09:00~15:30 KST) 구간만 추출한다. (60초 캐시)"""
+    """[김도희] 네이버 해외선물 1분봉(NQcv1)을 우선 조회해 한국 정규장(09:00~15:30 KST) 공백 없는 시계열을 추출한다.
+    네이버 당일 분봉에 정규장 구간이 아직 없는 시간대(장전·주말 등)에는 Yahoo 5분봉(5일)으로 폴백한다. (60초 캐시)"""
     now = time.time()
     cached = futures_intraday_cache.get('NQcv1')
     if cached and now - cached['ts'] < 60:
         return dict(cached['data'])
 
     empty = {'date': '', 'open_0900': 0.0, 'points': []}
+    headers = {'User-Agent': 'Mozilla/5.0'}
+
+    # 1차: 네이버 CME NQcv1 당일 1분봉 (공백 없음, 서머타임 자동 반영)
+    try:
+        from zoneinfo import ZoneInfo
+        n_res = requests.get(
+            'https://m.stock.naver.com/front-api/chart/pricesByPeriod'
+            '?reutersCode=NQcv1&category=major&chartInfoType=futures&scriptChartScope=day&scriptChartType=day',
+            headers=headers,
+            timeout=5
+        )
+        if n_res.status_code == 200:
+            n_body = (n_res.json().get('result') or {})
+            infos = n_body.get('priceInfos') or []
+            tz_src = ZoneInfo('America/Chicago')
+            tz_kst = ZoneInfo('Asia/Seoul')
+            by_date = {}
+            for x in infos:
+                dt_str = str(x.get('localDateTime') or '')
+                p = x.get('currentPrice')
+                if p is None:
+                    p = x.get('closePrice')
+                if len(dt_str) < 12 or p is None:
+                    continue
+                dt_kst = datetime.strptime(dt_str[:12], '%Y%m%d%H%M').replace(tzinfo=tz_src).astimezone(tz_kst)
+                hhmm = dt_kst.hour * 100 + dt_kst.minute
+                if 900 <= hhmm <= 1530:
+                    d_str = dt_kst.strftime('%Y-%m-%d')
+                    min_from_open = (dt_kst.hour * 60 + dt_kst.minute) - 540
+                    by_date.setdefault(d_str, []).append({
+                        'm': min_from_open,
+                        'p': round(float(p), 2),
+                        't': dt_kst.strftime('%H:%M'),
+                    })
+            if by_date:
+                latest_date = sorted(by_date.keys())[-1]
+                raw_pts = sorted(by_date[latest_date], key=lambda x: x['m'])
+                # SVG 경량화: 2분 간격으로 간추리되 시작점·끝점은 항상 보존
+                pts = [pt for idx_p, pt in enumerate(raw_pts) if idx_p == 0 or idx_p == len(raw_pts) - 1 or pt['m'] % 2 == 0]
+                data = {
+                    'date': latest_date,
+                    'open_0900': pts[0]['p'] if pts else 0.0,
+                    'points': pts,
+                }
+                futures_intraday_cache['NQcv1'] = {'data': data, 'ts': now}
+                return dict(data)
+    except Exception as e:
+        print(f"Error fetching Naver NQcv1 KR intraday: {e}")
+
+    # 2차 폴백: Yahoo Finance 5분봉(NQ=F, 최근 5일)
     try:
         from datetime import timezone
-        headers = {'User-Agent': 'Mozilla/5.0'}
         res = requests.get(
             'https://query1.finance.yahoo.com/v8/finance/chart/NQ=F?interval=5m&range=5d',
             headers=headers,
@@ -2822,6 +2961,109 @@ def get_nasdaq_futures_index():
     return result
 
 
+us_semi_quotes_cache = {}  # {'data': {...}, 'ts': float}
+
+
+def get_us_semi_overnight_quotes():
+    """[김정음] 23시간 미국 야간장/정규장 실시간 반도체 프록시(SOXX·NVDA·MU) 및 전일 필라델피아 반도체(.SOX) 조회 (20초 캐시)"""
+    now = time.time()
+    if us_semi_quotes_cache and now - us_semi_quotes_cache.get('ts', 0) < 20:
+        return dict(us_semi_quotes_cache['data'])
+
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    targets = [
+        ('SOXX.O', 'SOXX', '반도체'),
+        ('NVDA.O', 'NVDA', '엔비디아'),
+        ('MU.O',   'MU',   '마이크론'),
+    ]
+
+    def _f(v):
+        try:
+            return float(str(v).replace(',', '').strip())
+        except Exception:
+            return 0.0
+
+    def _fix_sign(val, cmp_obj):
+        name = ((cmp_obj or {}).get('name') or '').upper()
+        if name == 'FALLING' and val > 0:
+            return -val
+        return val
+
+    def _fetch_stock(item):
+        naver_sym, ticker, label = item
+        try:
+            r = requests.get(f'https://api.stock.naver.com/stock/{naver_sym}/basic', headers=headers, timeout=4)
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            reg_price = _f(d.get('closePriceRaw') or d.get('closePrice'))
+            reg_rate = _fix_sign(_f(d.get('fluctuationsRatioRaw') or d.get('fluctuationsRatio')), d.get('compareToPreviousPrice'))
+            mkt_status = (d.get('marketStatus') or '').upper()
+            ov = d.get('overMarketPriceInfo') or {}
+            ov_status = (ov.get('overMarketStatus') or '').upper()
+            ov_type = (ov.get('tradingSessionType') or '').upper()
+            ov_price = _f(ov.get('overPriceRaw') or ov.get('overPrice'))
+            ov_rate = _fix_sign(_f(ov.get('fluctuationsRatioRaw') or ov.get('fluctuationsRatio')), ov.get('compareToPreviousPrice'))
+
+            if mkt_status == 'OPEN' and reg_price > 0:
+                price, rate, session, is_live = reg_price, reg_rate, '본장', True
+                traded_at = d.get('localTradedAt') or ''
+            elif ov_status == 'OPEN' and ov_price > 0:
+                session_map = {'OVERNIGHT': '야간', 'PRE_MARKET': '프리', 'AFTER_MARKET': '애프터'}
+                price, rate, session, is_live = ov_price, ov_rate, session_map.get(ov_type, '시간외'), True
+                traded_at = ov.get('localTradedAt') or ''
+            else:
+                price, rate, session, is_live = reg_price, reg_rate, '마감', False
+                traded_at = d.get('localTradedAt') or ''
+
+            return {
+                'ticker': ticker,
+                'label': label,
+                'price': round(price, 2),
+                'rate': round(rate, 2),
+                'reg_price': round(reg_price, 2),
+                'reg_rate': round(reg_rate, 2),
+                'session': session,
+                'is_live': is_live,
+                'traded_at': traded_at,
+            }
+        except Exception as e:
+            print(f"[us semi quote] {naver_sym} failed: {e}")
+            return None
+
+    def _fetch_sox():
+        try:
+            r = requests.get('https://api.stock.naver.com/index/.SOX/basic', headers=headers, timeout=4)
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            price = _f(d.get('closePriceRaw') or d.get('closePrice'))
+            rate = _fix_sign(_f(d.get('fluctuationsRatioRaw') or d.get('fluctuationsRatio')), d.get('compareToPreviousPrice'))
+            return {'price': round(price, 2), 'rate': round(rate, 2), 'traded_at': d.get('localTradedAt') or ''}
+        except Exception:
+            return None
+
+    items = []
+    sox_info = None
+    try:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            fut_stocks = [ex.submit(_fetch_stock, t) for t in targets]
+            fut_sox = ex.submit(_fetch_sox)
+            for f in fut_stocks:
+                res = f.result()
+                if res and res['price'] > 0:
+                    items.append(res)
+            sox_info = fut_sox.result()
+    except Exception as e:
+        print(f"[us semi quote] pool failed: {e}")
+
+    data = {'items': items, 'sox': sox_info}
+    if items:
+        us_semi_quotes_cache['data'] = data
+        us_semi_quotes_cache['ts'] = now
+    return data
+
+
 @app.route('/api/market/indices', methods=['GET'])
 def get_market_indices_api():
     """[김정음] 주요 시장 지수(코스피, 코스닥, 나스닥 100 선물) 및 정규장 역행 급락 경고를 반환합니다."""
@@ -2832,6 +3074,7 @@ def get_market_indices_api():
         indices.append(data)
     nq = get_nasdaq_futures_index()
     nq['divergence_alert'] = _evaluate_nasdaq_divergence(indices[0], indices[1], nq)
+    nq['us_semi_quotes'] = get_us_semi_overnight_quotes()
     indices.append(nq)
     return jsonify(indices)
 
@@ -3315,7 +3558,7 @@ def _upsert_portfolio_buy(cursor, code, name, price, qty, owner='나', stop_loss
     """[김정음] 포트폴리오 매수 반영 공통 헬퍼.
     이미 보유 중(type='portfolio', 수량>0)이면 가중평균 평단으로 수량을 합산하고(추가 매수),
     미보유/관심종목/수량 0이면 신규 등록(upsert)한다. 반환: (merged, new_qty, new_avg)"""
-    price = float(price or 0)
+    price = round(float(price or 0))
     qty = int(qty or 0)
     cursor.execute("SELECT purchase_price, quantity, type, stop_loss_ratio, owner, target_buy_price FROM tr_my_stocks WHERE code = ?", (code,))
     row = cursor.fetchone()
@@ -3325,7 +3568,7 @@ def _upsert_portfolio_buy(cursor, code, name, price, qty, owner='나', stop_loss
         old_qty = int(existing['quantity'] or 0)
         old_price = float(existing['purchase_price'] or 0)
         new_qty = old_qty + qty
-        new_avg = round((old_price * old_qty + price * qty) / new_qty, 2)
+        new_avg = round((old_price * old_qty + price * qty) / new_qty)
         # 손절비율·목표가는 새 값이 있을 때만 갱신, 소유자·최초 편입일(added_at)은 유지
         new_sl = stop_loss_ratio if stop_loss_ratio else (existing.get('stop_loss_ratio') or 0)
         new_tbp = target_buy_price if target_buy_price else (existing.get('target_buy_price') or 0)
@@ -3434,9 +3677,9 @@ def get_rebuy_simulation():
                 **g,
                 'gross_proceeds': round(gross),
                 'net_proceeds': round(net),
-                'avg_sell_price': round(avg_sell_price, 2),
+                'avg_sell_price': round(avg_sell_price),
                 # 이 가격 이하로 재매수하면 매도 수량 이상을 되살 수 있음 (비용 반영)
-                'breakeven_price': round(avg_sell_price * (1 - sell_cost_rate / 100.0) / (1 + buy_fee_rate / 100.0), 2),
+                'breakeven_price': round(avg_sell_price * (1 - sell_cost_rate / 100.0) / (1 + buy_fee_rate / 100.0)),
                 'current_price': cur,
                 'held_qty': held_qty,
                 'held_avg_price': held_avg,
@@ -3456,7 +3699,7 @@ def get_rebuy_simulation():
                 if rebuy_qty > 0:
                     merged_qty = held_qty + rebuy_qty
                     item['merged_qty'] = merged_qty
-                    item['merged_avg_price'] = round((held_avg * held_qty + cur * rebuy_qty) / merged_qty, 2)
+                    item['merged_avg_price'] = round((held_avg * held_qty + cur * rebuy_qty) / merged_qty)
             items.append(item)
 
         items.sort(key=lambda x: max(x['sell_ids']), reverse=True)  # 최근 매도 입력 순

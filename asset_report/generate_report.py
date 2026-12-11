@@ -23,6 +23,7 @@ import overseas_service
 OUTPUT_DIR = os.path.join(CURRENT_DIR, "outputs")
 EXPENSES_PATH = os.path.join(CURRENT_DIR, "expenses.json")
 NOTES_PATH = os.path.join(CURRENT_DIR, "notes.json")
+SNAPSHOTS_PATH = os.path.join(CURRENT_DIR, "snapshots.json")
 
 EXPENSE_BROKER_ORDER = [
     ("KB증권", "KB증권"),
@@ -43,14 +44,80 @@ def _load_json_dict(path):
     return {}
 
 
-def load_expenses():
-    return _load_json_dict(EXPENSES_PATH)
+def load_expenses(target_month=None):
+    data = _load_json_dict(EXPENSES_PATH)
+    if target_month and isinstance(data.get(target_month), dict):
+        return data[target_month]
+    if any(b in data for _, b in EXPENSE_BROKER_ORDER):
+        return data
+    # 새 월 지출이 아직 등록되지 않은 경우 직전 월의 계좌 용도·카드 매핑만 자동 승계
+    month_keys = sorted(k for k, v in data.items() if isinstance(v, dict))
+    prior_keys = [k for k in month_keys if not target_month or k < target_month]
+    template_key = prior_keys[-1] if prior_keys else (month_keys[-1] if month_keys else None)
+    if not template_key:
+        return {}
+    inherited = {}
+    for _, display_name in EXPENSE_BROKER_ORDER:
+        src = data[template_key].get(display_name)
+        if not isinstance(src, dict):
+            continue
+        track = bool(src.get('track_amounts', True))
+        inherited[display_name] = {
+            'purpose': str(src.get('purpose', '') or '').strip(),
+            'target': str(src.get('target', '') or '').strip(),
+            'track_amounts': track,
+            'note': str(src.get('note', '') or '').strip() if not track else '',
+            'items': [],
+        }
+    return inherited
 
 
 def load_notes(target_month):
     notes_all = _load_json_dict(NOTES_PATH)
     entry = notes_all.get(target_month)
     return entry if isinstance(entry, dict) else None
+
+
+def load_previous_snapshot(target_month):
+    snapshots = _load_json_dict(SNAPSHOTS_PATH)
+    prev_keys = sorted(k for k in snapshots.keys() if k < target_month and isinstance(snapshots.get(k), dict))
+    return snapshots[prev_keys[-1]] if prev_keys else None
+
+
+def save_snapshot(target_month, snapshot_data):
+    snapshots = _load_json_dict(SNAPSHOTS_PATH)
+    snapshots[target_month] = snapshot_data
+    with open(SNAPSHOTS_PATH, "w", encoding="utf-8") as f:
+        json.dump(snapshots, f, ensure_ascii=False, indent=2)
+
+
+def _delta_color(diff, inverse_good=False):
+    if abs(diff) < 1e-9:
+        return "var(--text-dim)"
+    is_good = (diff < 0) if inverse_good else (diff > 0)
+    return "var(--emerald)" if is_good else "var(--rose)"
+
+
+def _fmt_signed(diff, unit="원", decimals=0):
+    if abs(diff) < 1e-9:
+        return f"0{unit}"
+    sign = "+" if diff > 0 else "-"
+    val = abs(diff)
+    fmt = f"{val:,.{decimals}f}" if decimals > 0 else f"{round(val):,}"
+    return f"{sign}{fmt}{unit}"
+
+
+def _fmt_delta_html(cur, prev, unit="원", decimals=0, show_pct=True, inverse_good=False, prefix="전월 대비 "):
+    if prev is None:
+        return ""
+    diff = cur - prev
+    color = _delta_color(diff, inverse_good=inverse_good)
+    signed_str = _fmt_signed(diff, unit=unit, decimals=decimals)
+    pct_str = ""
+    if show_pct and abs(prev) > 1e-9:
+        pct = (diff / abs(prev)) * 100
+        pct_str = f" ({'+' if pct > 0 else ''}{pct:.1f}%)"
+    return f'<span style="color: {color}; font-weight: 700;">{prefix}{signed_str}{pct_str}</span>'
 
 def get_db_connection():
     env_path = os.path.join(TRADE_DIR, ".env")
@@ -99,11 +166,21 @@ def fetch_live_domestic(code):
         pass
     return None, 0, 0
 
-def run_monthly_report(target_month=None):
+def run_monthly_report(target_month=None, force=False, use_actual_div=False):
     now = datetime.now()
+    current_ym = now.strftime("%Y-%m")
     if not target_month:
-        target_month = now.strftime("%Y-%m")
-    
+        target_month = current_ym
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    clean_month_str = target_month.replace("-", "_")
+    output_filename = f"asset_report_{clean_month_str}.html"
+    output_path = os.path.join(OUTPUT_DIR, output_filename)
+    if target_month < current_ym and os.path.exists(output_path) and not force:
+        print(f"⚠️ 마감된 과거 월({target_month}) 보고서가 이미 존재해 덮어쓰기를 건너뜁니다: {output_path}")
+        print("   재생성하려면 --force (-f) 옵션을 함께 지정해 주세요.")
+        return output_path
+
     year_str, month_str = target_month.split("-")[:2]
     edition_title = f"{year_str}년 {int(month_str)}월"
 
@@ -159,13 +236,46 @@ def run_monthly_report(target_month=None):
         FROM tr_overseas_stocks
     """)
     overseas_rows = cursor.fetchall()
+
+    cursor.execute("""
+        SELECT broker, payment_date, amount_gross, amount_net, exchange_rate, amount_net_krw, notes
+        FROM tr_dividend_history
+        WHERE market_type = 'OVERSEAS'
+    """)
+    div_history_rows = cursor.fetchall()
     conn.close()
+
+    div_hist_by_month = {}
+    for dr in div_history_rows:
+        ym = str(dr.get('payment_date') or '')[:7]
+        if not ym:
+            continue
+        b_map = div_hist_by_month.setdefault(ym, {})
+        b_name = dr.get('broker')
+        entry = b_map.setdefault(b_name, {
+            'gross_usd': 0.0, 'net_usd': 0.0, 'net_krw': 0.0,
+            'exchange_rate': float(dr.get('exchange_rate') or 0),
+            'payment_date': str(dr.get('payment_date') or ''),
+        })
+        entry['gross_usd'] += float(dr.get('amount_gross') or 0)
+        entry['net_usd'] += float(dr.get('amount_net') or 0)
+        entry['net_krw'] += float(dr.get('amount_net_krw') or 0)
+        if dr.get('exchange_rate'):
+            entry['exchange_rate'] = float(dr['exchange_rate'])
+
+    prev_snap = load_previous_snapshot(target_month)
+    prev_month_key = prev_snap.get('month') if prev_snap else None
+    prev_div_map = div_hist_by_month.get(prev_month_key, {}) if (use_actual_div and prev_month_key) else {}
+    actual_div_map = div_hist_by_month.get(target_month, {}) if use_actual_div else {}
+    has_actual_div = len(actual_div_map) > 0
 
     fx_rate = overseas_service.fetch_usd_krw_rate() or 1335.3
     agnc_detail = overseas_service.fetch_overseas_stock_detail('AGNC.O') or {}
     agnc_live_price = agnc_detail.get('close_price') or 8.95
+    y_num, m_num = int(year_str), int(month_str)
+    next_y, next_m = (y_num + 1, 1) if m_num == 12 else (y_num, m_num + 1)
     ex_div_date = agnc_detail.get('ex_dividend_date') or f"{year_str}.{month_str}.30."
-    pay_date = agnc_detail.get('dividend_date') or f"{year_str}.{int(month_str)+1:02d}.10."
+    pay_date = agnc_detail.get('dividend_date') or f"{next_y}.{next_m:02d}.10."
 
     overseas_stocks = []
     tot_ovs_qty = 0
@@ -189,6 +299,13 @@ def run_monthly_report(target_month=None):
         tot_ovs_cost_usd += cost_usd
         tot_ovs_eval_usd += eval_usd
 
+        act_entry = actual_div_map.get(r['broker'], {})
+        act_net_usd = float(act_entry.get('net_usd', 0) or 0) if has_actual_div else net_div_usd
+        act_net_krw = float(act_entry.get('net_krw', 0) or 0) if has_actual_div else net_div_krw
+        act_gross_usd = float(act_entry.get('gross_usd', 0) or 0) if has_actual_div else gross_div_usd
+        act_fx = float(act_entry.get('exchange_rate', 0) or fx_rate) if has_actual_div else fx_rate
+        act_pay_date = str(act_entry.get('payment_date') or pay_date) if has_actual_div else pay_date
+
         overseas_stocks.append({
             'broker': r['broker'],
             'name': r['name'],
@@ -202,7 +319,12 @@ def run_monthly_report(target_month=None):
             'profit_usd': eval_usd - cost_usd,
             'profit_rate': ((eval_usd - cost_usd) / cost_usd * 100) if cost_usd > 0 else 0,
             'net_div_usd': net_div_usd,
-            'net_div_krw': net_div_krw
+            'net_div_krw': net_div_krw,
+            'act_net_usd': act_net_usd,
+            'act_net_krw': act_net_krw,
+            'act_gross_usd': act_gross_usd,
+            'act_fx': act_fx,
+            'act_pay_date': act_pay_date,
         })
 
     tot_ovs_eval_krw = tot_ovs_eval_usd * fx_rate
@@ -218,21 +340,24 @@ def run_monthly_report(target_month=None):
     dom_ratio = (tot_dom_eval / grand_total_eval_krw * 100) if grand_total_eval_krw > 0 else 0
     ovs_ratio = (tot_ovs_eval_krw / grand_total_eval_krw * 100) if grand_total_eval_krw > 0 else 0
 
-    # 이번 달 배당금 지표
+    # 이번 달 배당금 지표 (실제 등록 내역 우선, 미등록 시 보유수량 기반 예상치)
     gross_div_usd = tot_ovs_qty * monthly_dps
     gross_div_krw = gross_div_usd * fx_rate
     net_div_usd = gross_div_usd * (1 - tax_rate)
     net_div_krw = net_div_usd * fx_rate
+    disp_net_div_usd = sum(s['act_net_usd'] for s in overseas_stocks) if has_actual_div else net_div_usd
+    disp_net_div_krw = round(sum(s['act_net_krw'] for s in overseas_stocks)) if has_actual_div else round(net_div_krw)
+    disp_pay_date = next((s['act_pay_date'] for s in overseas_stocks if s['act_pay_date']), pay_date)
 
     avg_ovs_cost_unit = (tot_ovs_cost_usd / tot_ovs_qty) if tot_ovs_qty > 0 else 0
     cur_yield = (1.44 / agnc_live_price) * 100 if agnc_live_price > 0 else 0
 
     # 지출 현황 (Slide 3: 원화 전용, KB증권 -> 한국투자증권 -> 미래에셋증권 순)
-    expenses_data = load_expenses()
+    expenses_data = load_expenses(target_month)
     expense_columns = []
     for db_broker, display_name in EXPENSE_BROKER_ORDER:
         div_krw = round(sum(
-            s['net_div_krw'] for s in overseas_stocks if s['broker'] == db_broker
+            s['act_net_krw'] for s in overseas_stocks if s['broker'] == db_broker
         ))
         raw_entry = expenses_data.get(display_name, [])
         if isinstance(raw_entry, dict):
@@ -340,10 +465,11 @@ def run_monthly_report(target_month=None):
                     for it in col['items']
                 )
                 if col['other_krw'] != 0:
+                    other_label = f"{col['target'] or col['display_name']} 이용 총액" if not col['items'] else "기타 사용액 (주요 내역 외)"
                     item_rows_html += f"""<tr>
                   <td style="color: var(--text-dim); font-size: 13.5px; padding: 9px 14px;">-</td>
-                  <td style="color: var(--text-muted); padding: 9px 14px;">기타 사용액 (주요 내역 외)</td>
-                  <td style="text-align: right; font-weight: 600; color: var(--text-muted); padding: 9px 14px;">{col['other_krw']:,}원</td>
+                  <td style="color: var(--text-muted); padding: 9px 14px;">{other_label}</td>
+                  <td style="text-align: right; font-weight: 600; color: var(--text-main); padding: 9px 14px;">{col['other_krw']:,}원</td>
                 </tr>"""
             else:
                 item_rows_html = """<tr>
@@ -393,20 +519,154 @@ def run_monthly_report(target_month=None):
 
     now_str = now.strftime("%Y년 %m월 %d일 %H:%M 기준")
 
-    # 참고 및 주요 메모 (Slide 4) 및 추가 투자 시뮬레이션 (Slide 5)
+    # 비교 기준 및 추가 슬라이드 (전월 비교 / 참고 메모 / 추가 투자 시뮬레이션)
     notes_entry = load_notes(target_month)
     note_items = notes_entry.get('items', []) if notes_entry else []
     sim_page = notes_entry.get('sim_page') if notes_entry else None
+    has_mom_slide = isinstance(prev_snap, dict)
     has_notes_slide = isinstance(note_items, list) and len(note_items) > 0
     has_sim_slide = isinstance(sim_page, dict) and isinstance(sim_page.get('allocations'), dict)
-    total_slides = 3 + (1 if has_notes_slide else 0) + (1 if has_sim_slide else 0)
+
+    next_slide_num = 4
+    mom_slide_num = None
+    notes_slide_num = None
+    sim_slide_num = None
+    if has_mom_slide:
+        mom_slide_num = next_slide_num
+        next_slide_num += 1
+    if has_notes_slide:
+        notes_slide_num = next_slide_num
+        next_slide_num += 1
+    if has_sim_slide:
+        sim_slide_num = next_slide_num
+        next_slide_num += 1
+    total_slides = next_slide_num - 1
+
     slide_3_next_btn = (
-        '<button class="nav-btn" onclick="goToSlide(4)">참고 메모 보기 ▶</button>'
-        if has_notes_slide else (
-            '<button class="nav-btn" onclick="goToSlide(4)">추가 투자 시뮬레이션 ▶</button>'
-            if has_sim_slide else ""
+        f'<button class="nav-btn" onclick="goToSlide({mom_slide_num})">전월 비교 보기 ▶</button>'
+        if has_mom_slide else (
+            f'<button class="nav-btn" onclick="goToSlide({notes_slide_num})">참고 메모 보기 ▶</button>'
+            if has_notes_slide else (
+                f'<button class="nav-btn" onclick="goToSlide({sim_slide_num})">추가 투자 시뮬레이션 ▶</button>'
+                if has_sim_slide else ""
+            )
         )
     )
+
+    prev_div_total_krw = (
+        round(sum(v['net_krw'] for v in prev_div_map.values()))
+        if prev_div_map else (prev_snap.get('div_net_krw') if prev_snap else None)
+    )
+    prev_div_total_usd = (
+        sum(v['net_usd'] for v in prev_div_map.values())
+        if prev_div_map else (prev_snap.get('div_net_usd') if prev_snap else None)
+    )
+    prev_spent_total_krw = prev_snap.get('spent_krw') if prev_snap else None
+    prev_remain_total_krw = (
+        (prev_div_total_krw - prev_spent_total_krw)
+        if (prev_div_total_krw is not None and prev_spent_total_krw is not None) else None
+    )
+
+    slide_mom_html = ""
+    if has_mom_slide:
+        prev_label = str(prev_snap.get('label') or prev_month_key or '전월')
+        prev_tot_eval = float(prev_snap.get('grand_total_eval_krw') or 0)
+        prev_dom_eval = float(prev_snap.get('tot_dom_eval_krw') or 0)
+        prev_ovs_eval = float(prev_snap.get('tot_ovs_eval_krw') or 0)
+        prev_ovs_qty = float(prev_snap.get('tot_ovs_qty') or 0)
+        prev_agnc_p = float(prev_snap.get('agnc_price') or 0)
+        prev_fx = float(prev_snap.get('fx_rate') or 0)
+
+        mom_next_btn = (
+            f'<button class="nav-btn" onclick="goToSlide({notes_slide_num})">참고 메모 보기 ▶</button>'
+            if has_notes_slide else (
+                f'<button class="nav-btn" onclick="goToSlide({sim_slide_num})">추가 투자 시뮬레이션 ▶</button>'
+                if has_sim_slide else ""
+            )
+        )
+        mom_rows = [
+            ("총 보유 자산 잔액", f"{round(prev_tot_eval):,}원", f"{round(grand_total_eval_krw):,}원", _fmt_delta_html(grand_total_eval_krw, prev_tot_eval, prefix="")),
+            ("국내주식 잔액", f"{round(prev_dom_eval):,}원", f"{round(tot_dom_eval):,}원", _fmt_delta_html(tot_dom_eval, prev_dom_eval, prefix="")),
+            ("해외주식 잔액 (KRW)", f"{round(prev_ovs_eval):,}원", f"{round(tot_ovs_eval_krw):,}원", _fmt_delta_html(tot_ovs_eval_krw, prev_ovs_eval, prefix="")),
+            ("AGNC 총 보유수량", f"{round(prev_ovs_qty):,} 주", f"{round(tot_ovs_qty):,} 주", _fmt_delta_html(tot_ovs_qty, prev_ovs_qty, unit=" 주", prefix="")),
+            ("AGNC 주가 / 적용 환율", f"${prev_agnc_p:.2f} · {prev_fx:,.1f}원", f"${agnc_live_price:.2f} · {fx_rate:,.1f}원", f'<span style="color: var(--text-muted); font-weight: 600;">{_fmt_signed(agnc_live_price - prev_agnc_p, unit="$", decimals=2).replace("+$", "+$").replace("-$", "-$")} · {_fmt_signed(fx_rate - prev_fx, unit="원", decimals=1)}</span>'),
+            ("월 배당 실수령액", f"{round(prev_div_total_krw):,}원 (${prev_div_total_usd:,.2f})", f"{disp_net_div_krw:,}원 (${disp_net_div_usd:,.2f})", _fmt_delta_html(disp_net_div_krw, prev_div_total_krw, prefix="")),
+            ("월 카드 지출 합계", f"{round(prev_spent_total_krw):,}원", f"{tot_exp_spent_krw:,}원", _fmt_delta_html(tot_exp_spent_krw, prev_spent_total_krw, inverse_good=True, prefix="")),
+            ("배당금 − 지출 잔액", f"{round(prev_remain_total_krw):+,}원", f"{tot_exp_remain_krw:+,}원", _fmt_delta_html(tot_exp_remain_krw, prev_remain_total_krw, show_pct=False, prefix="")),
+        ]
+        # Fix currency sign formatting for USD price diff cleanly
+        price_diff = agnc_live_price - prev_agnc_p
+        price_diff_str = f"+${abs(price_diff):.2f}" if price_diff > 0 else (f"-${abs(price_diff):.2f}" if price_diff < 0 else "$0.00")
+        mom_rows[4] = (
+            "AGNC 주가 / 적용 환율",
+            f"${prev_agnc_p:.2f} · {prev_fx:,.1f}원",
+            f"${agnc_live_price:.2f} · {fx_rate:,.1f}원",
+            f'<span style="color: var(--text-muted); font-weight: 600;">{price_diff_str} · {_fmt_signed(fx_rate - prev_fx, unit="원", decimals=1)}</span>',
+        )
+        mom_rows_html = "".join(
+            f"""<tr>
+              <td style="font-weight: 600; padding: 10px 14px;">{lbl}</td>
+              <td style="text-align: right; color: var(--text-muted); padding: 10px 14px;">{pv}</td>
+              <td style="text-align: right; font-weight: 700; padding: 10px 14px;">{cv}</td>
+              <td style="text-align: right; padding: 10px 14px;">{dv}</td>
+            </tr>"""
+            for lbl, pv, cv, dv in mom_rows
+        )
+        slide_mom_html = f"""
+  <!-- SLIDE {mom_slide_num}: 전월 대비 변동 요약 ({edition_title}) -->
+  <div class="slide" id="slide-{mom_slide_num}">
+    <div>
+      <div class="slide-header">
+        <div>
+          <div style="font-size:14px; color:var(--cyan); font-weight:700; margin-bottom:4px;">MONTH OVER MONTH • {prev_label} → {edition_title}</div>
+          <h1 class="slide-title">전월 대비 변동 요약</h1>
+        </div>
+        <div class="slide-meta" style="text-align: right;">{now_str}</div>
+      </div>
+
+      <div class="grid-3" style="margin-bottom: 16px;">
+        <div class="card card-highlight">
+          <div class="kpi-label">총 자산 증감</div>
+          <div class="kpi-value" style="color: {_delta_color(grand_total_eval_krw - prev_tot_eval)};">{_fmt_signed(grand_total_eval_krw - prev_tot_eval)}</div>
+          <div class="kpi-sub">{round(prev_tot_eval):,}원 → {round(grand_total_eval_krw):,}원</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">AGNC 보유수량 증감</div>
+          <div class="kpi-value" style="color: {_delta_color(tot_ovs_qty - prev_ovs_qty)};">{_fmt_signed(tot_ovs_qty - prev_ovs_qty, unit=" 주")}</div>
+          <div class="kpi-sub">{round(prev_ovs_qty):,}주 → {round(tot_ovs_qty):,}주</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">배당·지출 잔액 증감</div>
+          <div class="kpi-value" style="color: {_delta_color(tot_exp_remain_krw - prev_remain_total_krw)};">{_fmt_signed(tot_exp_remain_krw - prev_remain_total_krw)}</div>
+          <div class="kpi-sub">{round(prev_remain_total_krw):+,}원 → {tot_exp_remain_krw:+,}원</div>
+        </div>
+      </div>
+
+      <div class="card" style="padding: 0; overflow: hidden;">
+        <table>
+          <thead>
+            <tr>
+              <th style="padding: 10px 14px;">항목</th>
+              <th style="text-align: right; padding: 10px 14px;">전월 ({prev_label})</th>
+              <th style="text-align: right; padding: 10px 14px;">당월 ({edition_title})</th>
+              <th style="text-align: right; padding: 10px 14px;">전월 대비 증감</th>
+            </tr>
+          </thead>
+          <tbody>
+            {mom_rows_html}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="deck-nav no-print">
+      <div>슬라이드 {mom_slide_num} / {total_slides} (방향키 ← / → 로 전환)</div>
+      <div>
+        <button class="nav-btn" onclick="goToSlide(3)">◀ 지출 현황 보기</button>
+        {mom_next_btn}
+      </div>
+    </div>
+  </div>"""
 
     slide_4_html = ""
     if has_notes_slide:
@@ -521,14 +781,16 @@ def run_monthly_report(target_month=None):
             if len(note_items) >= 2
             else "flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 16px; margin-bottom: 16px;"
         )
+    notes_prev_num = mom_slide_num if has_mom_slide else 3
+    notes_prev_label = "◀ 전월 비교 보기" if has_mom_slide else "◀ 지출 현황 보기"
     slide_4_next_btn = (
-        '<button class="nav-btn" onclick="goToSlide(5)">추가 투자 시뮬레이션 ▶</button>'
+        f'<button class="nav-btn" onclick="goToSlide({sim_slide_num})">추가 투자 시뮬레이션 ▶</button>'
         if has_sim_slide else ""
     )
     if has_notes_slide:
         slide_4_html = f"""
-  <!-- SLIDE 4: 참고 및 주요 메모 ({edition_title}) -->
-  <div class="slide" id="slide-4">
+  <!-- SLIDE {notes_slide_num}: 참고 및 주요 메모 ({edition_title}) -->
+  <div class="slide" id="slide-{notes_slide_num}">
     <div>
       <div class="slide-header">
         <div>
@@ -544,9 +806,9 @@ def run_monthly_report(target_month=None):
     </div>
 
     <div class="deck-nav no-print">
-      <div>슬라이드 4 / {total_slides} (방향키 ← / → 로 전환)</div>
+      <div>슬라이드 {notes_slide_num} / {total_slides} (방향키 ← / → 로 전환)</div>
       <div>
-        <button class="nav-btn" onclick="goToSlide(3)">◀ 지출 현황 보기</button>
+        <button class="nav-btn" onclick="goToSlide({notes_prev_num})">{notes_prev_label}</button>
         {slide_4_next_btn}
       </div>
     </div>
@@ -554,9 +816,8 @@ def run_monthly_report(target_month=None):
 
     slide_5_html = ""
     if has_sim_slide:
-        sim_slide_num = 5 if has_notes_slide else 4
-        sim_prev_num = sim_slide_num - 1
-        sim_prev_label = "◀ 참고 메모 보기" if has_notes_slide else "◀ 지출 현황 보기"
+        sim_prev_num = notes_slide_num if has_notes_slide else (mom_slide_num if has_mom_slide else 3)
+        sim_prev_label = "◀ 참고 메모 보기" if has_notes_slide else ("◀ 전월 비교 보기" if has_mom_slide else "◀ 지출 현황 보기")
         holder_map = {"KB증권": "피부양자", "한국투자": "피부양자", "미래에셋": "직장가입자"}
         unit_krw = agnc_live_price * fx_rate
 
@@ -739,6 +1000,119 @@ def run_monthly_report(target_month=None):
       </div>
     </div>
   </div>"""
+
+    prev_broker_qty = (prev_snap.get('broker_qty') or {}) if prev_snap else {}
+    s1_total_delta = f" · {_fmt_delta_html(grand_total_eval_krw, prev_snap.get('grand_total_eval_krw'))}" if prev_snap else ""
+    s1_dom_delta = f" · {_fmt_delta_html(tot_dom_eval, prev_snap.get('tot_dom_eval_krw'))}" if prev_snap else ""
+    s1_ovs_delta = f" · {_fmt_delta_html(tot_ovs_eval_krw, prev_snap.get('tot_ovs_eval_krw'))}" if prev_snap else ""
+    s1_ovs_qty_delta = (
+        f" <span style='font-size:13px;'>({_fmt_delta_html(tot_ovs_qty, prev_snap.get('tot_ovs_qty'), unit='주', show_pct=False, prefix='')})</span>"
+        if (prev_snap and prev_snap.get('tot_ovs_qty') is not None and round(tot_ovs_qty - prev_snap.get('tot_ovs_qty')) != 0) else ""
+    )
+
+    def _broker_qty_delta_badge(broker_name, cur_q):
+        pq = prev_broker_qty.get(broker_name)
+        if pq is None or round(cur_q - pq) == 0:
+            return ""
+        return f'<div style="font-size:12.5px;">{_fmt_delta_html(cur_q, pq, unit=" 주", show_pct=False, prefix="전월 대비 ")}</div>'
+
+    if has_actual_div:
+        slide_2_meta = f"AGNC 인베스트먼트 (보유 {tot_ovs_qty:,.0f}주 · {disp_pay_date} 실수령 등록 기준)"
+        slide_2_kpi1_label = "이번 달 실수령액 (실제 입금)"
+        slide_2_kpi1_val = f"{disp_net_div_krw:,}원"
+        slide_2_kpi1_sub = f"${disp_net_div_usd:,.2f}" + (f" · {_fmt_delta_html(disp_net_div_krw, prev_div_total_krw)}" if prev_div_total_krw is not None else " (통장 입금액)")
+        slide_2_kpi2_label = "현재 전량 기준 다음 달 예상 (세후)"
+        slide_2_kpi2_val = f"{round(net_div_krw):,}원"
+        slide_2_kpi2_sub = f"${net_div_usd:,.2f} (배당락 후 매수분 포함 {tot_ovs_qty:,.0f}주)"
+        slide_2_thead = """
+            <tr>
+              <th>증권사 (계좌)</th>
+              <th style="text-align:right;">보유수량</th>
+              <th style="text-align:right;">적용 환율</th>
+              <th style="text-align:right;">실수령액 (USD)</th>
+              <th style="text-align:right;">실수령액 (원화)</th>
+              <th style="text-align:right;">전월 대비</th>
+              <th style="text-align:right;">비중</th>
+            </tr>"""
+        slide_2_rows_html = ""
+        for s in overseas_stocks:
+            pb_div = prev_div_map.get(s['broker'], {}).get('net_krw') if prev_div_map else ((prev_snap.get('div_broker_net_krw') or {}).get(s['broker']) if prev_snap else None)
+            pb_delta = _fmt_delta_html(s['act_net_krw'], pb_div, prefix="") if pb_div is not None else "-"
+            share_pct = (s['act_net_krw'] / disp_net_div_krw * 100) if disp_net_div_krw > 0 else 0
+            slide_2_rows_html += f"""
+            <tr>
+              <td><strong>{s['broker']}</strong></td>
+              <td style="text-align:right;">{s['quantity']:,.0f} 주</td>
+              <td style="text-align:right;">{s['act_fx']:,.1f}원</td>
+              <td style="text-align:right; font-weight:700;">${s['act_net_usd']:,.2f}</td>
+              <td style="text-align:right; font-weight:700; color:var(--emerald);">{round(s['act_net_krw']):,}원</td>
+              <td style="text-align:right;">{pb_delta}</td>
+              <td style="text-align:right; color:var(--text-dim);">{share_pct:.1f}%</td>
+            </tr>"""
+        tot_div_delta_cell = _fmt_delta_html(disp_net_div_krw, prev_div_total_krw, prefix="") if prev_div_total_krw is not None else "-"
+        slide_2_rows_html += f"""
+            <tr style="background:rgba(255,255,255,0.03); font-weight:800;">
+              <td style="text-align:center;">합 계</td>
+              <td style="text-align:right;">{tot_ovs_qty:,.0f} 주</td>
+              <td style="text-align:right;">-</td>
+              <td style="text-align:right; color:var(--emerald);">${disp_net_div_usd:,.2f}</td>
+              <td style="text-align:right; color:var(--emerald); font-size:18px;">{disp_net_div_krw:,}원</td>
+              <td style="text-align:right;">{tot_div_delta_cell}</td>
+              <td style="text-align:right;">100.0%</td>
+            </tr>"""
+    else:
+        slide_2_meta = f"AGNC 인베스트먼트 (총 {tot_ovs_qty:,.0f} 주)"
+        slide_2_kpi1_label = "이번 달 실수령액 (세후 15% 공제)"
+        slide_2_kpi1_val = f"{round(net_div_krw):,}원"
+        slide_2_kpi1_sub = f"${net_div_usd:,.2f} (통장 입금액)" + (f" · {_fmt_delta_html(net_div_krw, prev_div_total_krw)}" if prev_div_total_krw is not None else "")
+        slide_2_kpi2_label = "세전 배당 총액"
+        slide_2_kpi2_val = f"{round(gross_div_krw):,}원"
+        slide_2_kpi2_sub = f"${gross_div_usd:,.2f} (주당 $0.12 · 3개 계좌 합산)"
+        has_prev_div_col = prev_div_total_krw is not None
+        prev_col_th = '<th style="text-align:right;">전월 대비</th>' if has_prev_div_col else ""
+        slide_2_thead = f"""
+            <tr>
+              <th>증권사 (계좌)</th>
+              <th style="text-align:right;">보유수량</th>
+              <th style="text-align:right;">주당 배당금</th>
+              <th style="text-align:right;">세전 배당금 (USD)</th>
+              <th style="text-align:right;">실수령액 (USD, 15% 공제)</th>
+              <th style="text-align:right;">실수령액 (원화 환산)</th>
+              {prev_col_th}
+              <th style="text-align:right;">비중</th>
+            </tr>"""
+        slide_2_rows_html = ""
+        for s in overseas_stocks:
+            pb_div = (prev_snap.get('div_broker_net_krw') or {}).get(s['broker']) if prev_snap else None
+            pb_td = f'<td style="text-align:right;">{_fmt_delta_html(s["net_div_krw"], pb_div, prefix="") if pb_div is not None else "-"}</td>' if has_prev_div_col else ""
+            slide_2_rows_html += f"""
+            <tr>
+              <td><strong>{s['broker']}</strong></td>
+              <td style="text-align:right;">{s['quantity']:,.0f} 주</td>
+              <td style="text-align:right;">${monthly_dps:.2f}</td>
+              <td style="text-align:right;">${(s['quantity'] * monthly_dps):,.2f}</td>
+              <td style="text-align:right; font-weight:700;">${s['net_div_usd']:,.2f}</td>
+              <td style="text-align:right; font-weight:700; color:var(--emerald);">{s['net_div_krw']:,.0f}원</td>
+              {pb_td}
+              <td style="text-align:right; color:var(--text-dim);">{s['quantity'] / tot_ovs_qty * 100:.1f}%</td>
+            </tr>"""
+        tot_prev_td = f'<td style="text-align:right;">{_fmt_delta_html(net_div_krw, prev_div_total_krw, prefix="")}</td>' if has_prev_div_col else ""
+        slide_2_rows_html += f"""
+            <tr style="background:rgba(255,255,255,0.03); font-weight:800;">
+              <td style="text-align:center;">합 계</td>
+              <td style="text-align:right;">{tot_ovs_qty:,.0f} 주</td>
+              <td style="text-align:right;">${monthly_dps:.2f}</td>
+              <td style="text-align:right;">${gross_div_usd:,.2f}</td>
+              <td style="text-align:right; color:var(--emerald);">${net_div_usd:,.2f}</td>
+              <td style="text-align:right; color:var(--emerald); font-size:18px;">{net_div_krw:,.0f}원</td>
+              {tot_prev_td}
+              <td style="text-align:right;">100.0%</td>
+            </tr>"""
+
+    s3_div_sub = f"KB·한투·미래 합산" + (f" · {_fmt_delta_html(tot_exp_div_krw, prev_div_total_krw)}" if prev_div_total_krw is not None else "")
+    s3_spent_sub = "등록된 카드 사용 합계" + (f" · {_fmt_delta_html(tot_exp_spent_krw, prev_spent_total_krw, inverse_good=True)}" if prev_spent_total_krw is not None else "")
+    s3_remain_sub = "배당금 실수령액 − 지출 합계" + (f" · {_fmt_delta_html(tot_exp_remain_krw, prev_remain_total_krw, show_pct=False)}" if prev_remain_total_krw is not None else "")
+    tot_exp_remain_str = f"+{tot_exp_remain_krw:,}원" if tot_exp_remain_krw > 0 else f"{tot_exp_remain_krw:,}원"
 
     html_content = f"""<!DOCTYPE html>
 <html lang="ko">
@@ -968,17 +1342,17 @@ td {{
         <div class="card card-highlight">
           <div class="kpi-label">총 보유 자산 잔액</div>
           <div class="kpi-value" style="color:var(--emerald);">{grand_total_eval_krw:,.0f}원</div>
-          <div class="kpi-sub">국내 {dom_ratio:.1f}% · 해외 {ovs_ratio:.1f}%</div>
+          <div class="kpi-sub">국내 {dom_ratio:.1f}% · 해외 {ovs_ratio:.1f}%{s1_total_delta}</div>
         </div>
         <div class="card">
           <div class="kpi-label">국내주식 잔액</div>
           <div class="kpi-value" style="color:var(--amber);">{tot_dom_eval:,.0f}원</div>
-          <div class="kpi-sub">{len(domestic_stocks)}종목 보유</div>
+          <div class="kpi-sub">{len(domestic_stocks)}종목 보유{s1_dom_delta}</div>
         </div>
         <div class="card">
           <div class="kpi-label">해외주식 잔액</div>
           <div class="kpi-value" style="color:var(--cyan);">{tot_ovs_eval_krw:,.0f}원</div>
-          <div class="kpi-sub">${tot_ovs_eval_usd:,.2f} (3개 증권사 합산)</div>
+          <div class="kpi-sub">${tot_ovs_eval_usd:,.2f}{s1_ovs_delta}</div>
         </div>
       </div>
 
@@ -1039,7 +1413,7 @@ td {{
               {"".join([f'''
               <tr>
                 <td><strong>{s['name']}</strong><div style="font-size:13px; color:var(--text-dim);">{s['broker']}</div></td>
-                <td style="text-align:right;">{s['quantity']:,.0f} 주</td>
+                <td style="text-align:right;">{s['quantity']:,.0f} 주{_broker_qty_delta_badge(s['broker'], s['quantity'])}</td>
                 <td style="text-align:right;">${s['current_price']:.2f}</td>
                 <td style="text-align:right; font-weight:700;">
                   {s['eval_krw']:,.0f}원
@@ -1051,7 +1425,7 @@ td {{
             <tfoot>
               <tr style="background:rgba(255,255,255,0.03); font-weight:800;">
                 <td>해외주식 합계</td>
-                <td style="text-align:right;">{tot_ovs_qty:,.0f} 주</td>
+                <td style="text-align:right;">{tot_ovs_qty:,.0f} 주{s1_ovs_qty_delta}</td>
                 <td></td>
                 <td style="text-align:right; color:var(--cyan); font-size:17px;">
                   {tot_ovs_eval_krw:,.0f}원
@@ -1082,20 +1456,20 @@ td {{
           <div style="font-size:14px; color:var(--emerald); font-weight:700; margin-bottom:4px;">MONTHLY DIVIDEND • {edition_title}</div>
           <h1 class="slide-title">이번 달 배당금 수령 현황</h1>
         </div>
-        <div class="slide-meta">AGNC 인베스트먼트 (총 {tot_ovs_qty:,.0f} 주)</div>
+        <div class="slide-meta">{slide_2_meta}</div>
       </div>
 
       <!-- 배당 핵심 KPI -->
       <div class="grid-2" style="margin-bottom: 20px;">
         <div class="card card-highlight">
-          <div class="kpi-label">이번 달 실수령액 (세후 15% 공제)</div>
-          <div class="kpi-value" style="color:var(--emerald);">{net_div_krw:,.0f}원</div>
-          <div class="kpi-sub">${net_div_usd:,.2f} (통장 입금액)</div>
+          <div class="kpi-label">{slide_2_kpi1_label}</div>
+          <div class="kpi-value" style="color:var(--emerald);">{slide_2_kpi1_val}</div>
+          <div class="kpi-sub">{slide_2_kpi1_sub}</div>
         </div>
         <div class="card">
-          <div class="kpi-label">세전 배당 총액</div>
-          <div class="kpi-value">{gross_div_krw:,.0f}원</div>
-          <div class="kpi-sub">${gross_div_usd:,.2f} (주당 $0.12 · 3개 계좌 합산)</div>
+          <div class="kpi-label">{slide_2_kpi2_label}</div>
+          <div class="kpi-value">{slide_2_kpi2_val}</div>
+          <div class="kpi-sub">{slide_2_kpi2_sub}</div>
         </div>
       </div>
 
@@ -1103,37 +1477,10 @@ td {{
       <div class="card" style="padding:0; overflow:hidden;">
         <table>
           <thead>
-            <tr>
-              <th>증권사 (계좌)</th>
-              <th style="text-align:right;">보유수량</th>
-              <th style="text-align:right;">주당 배당금</th>
-              <th style="text-align:right;">세전 배당금 (USD)</th>
-              <th style="text-align:right;">실수령액 (USD, 15% 공제)</th>
-              <th style="text-align:right;">실수령액 (원화 환산)</th>
-              <th style="text-align:right;">비중</th>
-            </tr>
+            {slide_2_thead}
           </thead>
           <tbody>
-            {"".join([f'''
-            <tr>
-              <td><strong>{s['broker']}</strong></td>
-              <td style="text-align:right;">{s['quantity']:,.0f} 주</td>
-              <td style="text-align:right;">${monthly_dps:.2f}</td>
-              <td style="text-align:right;">${(s['quantity'] * monthly_dps):,.2f}</td>
-              <td style="text-align:right; font-weight:700;">${s['net_div_usd']:,.2f}</td>
-              <td style="text-align:right; font-weight:700; color:var(--emerald);">{s['net_div_krw']:,.0f}원</td>
-              <td style="text-align:right; color:var(--text-dim);">{s['quantity'] / tot_ovs_qty * 100:.1f}%</td>
-            </tr>
-            ''' for s in overseas_stocks])}
-            <tr style="background:rgba(255,255,255,0.03); font-weight:800;">
-              <td style="text-align:center;">합 계</td>
-              <td style="text-align:right;">{tot_ovs_qty:,.0f} 주</td>
-              <td style="text-align:right;">${monthly_dps:.2f}</td>
-              <td style="text-align:right;">${gross_div_usd:,.2f}</td>
-              <td style="text-align:right; color:var(--emerald);">${net_div_usd:,.2f}</td>
-              <td style="text-align:right; color:var(--emerald); font-size:18px;">{net_div_krw:,.0f}원</td>
-              <td style="text-align:right;">100.0%</td>
-            </tr>
+            {slide_2_rows_html}
           </tbody>
         </table>
       </div>
@@ -1163,17 +1510,17 @@ td {{
         <div class="card card-highlight">
           <div class="kpi-label">이번 달 배당금 (실수령 합계)</div>
           <div class="kpi-value" style="color: var(--emerald);">{tot_exp_div_krw:,}원</div>
-          <div class="kpi-sub">KB증권 · 한국투자증권 · 미래에셋증권 합산</div>
+          <div class="kpi-sub">{s3_div_sub}</div>
         </div>
         <div class="card">
           <div class="kpi-label">지출 합계</div>
           <div class="kpi-value">{tot_exp_spent_krw:,}원</div>
-          <div class="kpi-sub">등록된 지출 항목 합계 (expenses.json)</div>
+          <div class="kpi-sub">{s3_spent_sub}</div>
         </div>
         <div class="card">
           <div class="kpi-label">잔액</div>
-          <div class="kpi-value" style="color: {tot_exp_remain_color};">{tot_exp_remain_krw:,}원</div>
-          <div class="kpi-sub">배당금 실수령액 − 지출 합계</div>
+          <div class="kpi-value" style="color: {tot_exp_remain_color};">{tot_exp_remain_str}</div>
+          <div class="kpi-sub">{s3_remain_sub}</div>
         </div>
       </div>
     </div>
@@ -1190,6 +1537,7 @@ td {{
       </div>
     </div>
   </div>
+{slide_mom_html}
 {slide_4_html}
 {slide_5_html}
 
@@ -1224,16 +1572,39 @@ window.addEventListener('keydown', (e) => {{
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(html_content)
 
+    save_snapshot(target_month, {
+        "month": target_month,
+        "label": edition_title,
+        "fx_rate": round(fx_rate, 2),
+        "agnc_price": round(agnc_live_price, 4),
+        "grand_total_eval_krw": round(grand_total_eval_krw),
+        "tot_dom_eval_krw": round(tot_dom_eval),
+        "tot_ovs_eval_krw": round(tot_ovs_eval_krw),
+        "tot_ovs_eval_usd": round(tot_ovs_eval_usd, 2),
+        "tot_ovs_qty": round(tot_ovs_qty),
+        "broker_qty": {s['broker']: round(s['quantity']) for s in overseas_stocks},
+        "div_net_krw": disp_net_div_krw,
+        "div_net_usd": round(disp_net_div_usd, 2),
+        "div_broker_net_krw": {
+            s['broker']: round(s['act_net_krw'] if has_actual_div else s['net_div_krw'])
+            for s in overseas_stocks
+        },
+        "spent_krw": tot_exp_spent_krw,
+        "spent_by_broker": {c['db_broker']: c['spent_krw'] for c in expense_columns},
+    })
+
     print("=" * 60)
     print(f"✅ [{edition_title}] 자산 및 이번 달 배당금 보고서 생성 완료")
     print(f"• 저장 파일: {output_path}")
-    print(f"• 총 평가금액: ₩{grand_total_eval_krw:,.0f} (손익 {'+' if grand_total_profit_krw >= 0 else ''}₩{grand_total_profit_krw:,.0f} / {grand_total_profit_rate:.2f}%)")
-    print(f"• 이번 달 배당금(실수령): ₩{net_div_krw:,.0f} (${net_div_usd:,.2f} / 입금일: {pay_date})")
+    print(f"• 총 평가금액: {grand_total_eval_krw:,.0f}원 (손익 {'+' if grand_total_profit_krw >= 0 else ''}{grand_total_profit_krw:,.0f}원 / {grand_total_profit_rate:.2f}%)")
+    print(f"• 이번 달 배당금(실수령): {disp_net_div_krw:,}원 (${disp_net_div_usd:,.2f} / 입금일: {disp_pay_date})")
     print("=" * 60)
     return output_path
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="자산 및 배당금 현황 보고서 생성기")
     parser.add_argument("--month", "-m", type=str, default=None, help="대상 월 (예: 2026-10)")
+    parser.add_argument("--force", "-f", action="store_true", help="이미 생성된 과거 월 보고서를 강제로 덮어쓰기")
+    parser.add_argument("--actual-div", action="store_true", help="tr_dividend_history에 등록된 실제 입금 배당액 우선 사용")
     args = parser.parse_args()
-    run_monthly_report(args.month)
+    run_monthly_report(args.month, force=args.force, use_actual_div=args.actual_div)
