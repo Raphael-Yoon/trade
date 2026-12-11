@@ -44,6 +44,9 @@ def _init_sqlite():
         ('owner', "TEXT DEFAULT '나'"),
         ('type', "TEXT DEFAULT 'portfolio'"),
         ('target_buy_price', 'REAL DEFAULT 0'),
+        ('today_buy_date', "TEXT DEFAULT ''"),
+        ('today_buy_qty', 'INTEGER DEFAULT 0'),
+        ('today_buy_price', 'REAL DEFAULT 0'),
     ]:
         try:
             cursor.execute(f"ALTER TABLE tr_my_stocks ADD COLUMN {col_name} {col_def}")
@@ -90,13 +93,17 @@ def _init_sqlite():
             sell_date TEXT,
             created_at TEXT,
             rebuy_status TEXT DEFAULT 'open',
-            rebuy_closed_at TEXT
+            rebuy_closed_at TEXT,
+            rebuy_bought_qty INTEGER DEFAULT 0,
+            rebuy_used_amount REAL DEFAULT 0
         )
     ''')
-    # [김정음] 매도 자금 재매수 시뮬레이션: open(재매수 대기) / rebought(재매수 완료) / dismissed(시뮬 제외)
+    # [김정음] 매도 자금 리로드 시뮬레이션: open(리로드 대기/분할 진행) / rebought(리로드 완료) / dismissed(시뮬 제외)
     for col_name, col_def in [
         ('rebuy_status', "TEXT DEFAULT 'open'"),
         ('rebuy_closed_at', 'TEXT'),
+        ('rebuy_bought_qty', 'INTEGER DEFAULT 0'),
+        ('rebuy_used_amount', 'REAL DEFAULT 0'),
     ]:
         try:
             cursor.execute(f"ALTER TABLE tr_sell_history ADD COLUMN {col_name} {col_def}")
@@ -433,6 +440,9 @@ def _init_mysql():
         ('owner', "VARCHAR(50) DEFAULT '나'"),
         ('type', "VARCHAR(50) DEFAULT 'portfolio'"),
         ('target_buy_price', 'DOUBLE DEFAULT 0'),
+        ('today_buy_date', "VARCHAR(10) DEFAULT ''"),
+        ('today_buy_qty', 'INT DEFAULT 0'),
+        ('today_buy_price', 'DOUBLE DEFAULT 0'),
     ]:
         add_column_if_not_exists("tr_my_stocks", col_name, col_def)
 
@@ -473,13 +483,17 @@ def _init_mysql():
             sell_date VARCHAR(50),
             created_at VARCHAR(50),
             rebuy_status VARCHAR(20) DEFAULT 'open',
-            rebuy_closed_at VARCHAR(50)
+            rebuy_closed_at VARCHAR(50),
+            rebuy_bought_qty INT DEFAULT 0,
+            rebuy_used_amount DOUBLE DEFAULT 0
         )
     ''')
     if add_column_if_not_exists("tr_sell_history", "rebuy_status", "VARCHAR(20) DEFAULT 'open'"):
         # 기능 도입 이전의 과거 매도 건은 시뮬레이션 대상에서 제외 (컬럼을 실제로 추가한 워커 1곳에서만 실행)
         cursor.execute("UPDATE tr_sell_history SET rebuy_status = 'dismissed'")
     add_column_if_not_exists("tr_sell_history", "rebuy_closed_at", "VARCHAR(50)")
+    add_column_if_not_exists("tr_sell_history", "rebuy_bought_qty", "INT DEFAULT 0")
+    add_column_if_not_exists("tr_sell_history", "rebuy_used_amount", "DOUBLE DEFAULT 0")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS tr_stocks_master (

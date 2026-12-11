@@ -446,12 +446,14 @@ financial_cache = {}
 industry_cache = {}
 
 # [김선화] 보유 기간 중 최고가(Trailing Stop 기준) 캐시
-# 형식: {code: {'high': 0, 'high_date': '', 'high_kospi': 0, 'date': ''}}
+# 형식: {code: {'high': 0, 'high_date': '', 'high_kospi': 0, 'date': '', 'weighted': False}}
 holding_high_cache_file = os.path.join(RESULTS_DIR, 'holding_high_cache.json')
+_holding_high_cache_mtime = 0.0
 try:
     if os.path.exists(holding_high_cache_file):
         with open(holding_high_cache_file, 'r', encoding='utf-8') as f:
             holding_high_cache = json.load(f)
+        _holding_high_cache_mtime = os.path.getmtime(holding_high_cache_file)
     else:
         holding_high_cache = {}
 except Exception as e:
@@ -2742,7 +2744,7 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
             if kr_holding_up:
                 msg = (
                     f"{holding_txt} 상승·횡보 중이나 {nq_txt} 하락과 "
-                    f"코스피 외국인 순매도({f_txt})가 동반됐습니다. 대형주(삼전·하이닉스) 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
+                    f"코스피 외국인 순매도({f_txt})가 동반됐습니다. 대형주(삼전·하이닉스) 20~30% 부분 매도 후 리로드 시뮬을 검토하세요."
                 )
             elif k_rate <= -3.5:
                 msg = (
@@ -2752,7 +2754,7 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
             else:
                 msg = (
                     f"코스피({k_rate:+.2f}%) 하락과 함께 {nq_txt} 하락·코스피 외국인 순매도({f_txt})가 동반됐습니다. "
-                    f"추가 하락 대비 대형주 20~30% 부분 매도 후 재매수 시뮬을 검토하세요."
+                    f"추가 하락 대비 대형주 20~30% 부분 매도 후 리로드 시뮬을 검토하세요."
                 )
             base_resp.update({
                 'active': True,
@@ -2793,20 +2795,20 @@ def _evaluate_nasdaq_divergence(kospi_data, kosdaq_data, nq_data):
         if k_rate >= 2.5:
             buy_msg = (
                 f"코스피({k_rate:+.2f}%)·{nq_txt} 동반 강세와 외국인 순매수({f_txt})가 이어지고 있습니다. "
-                f"이미 지수가 많이 오른 구간이므로 재매수 시뮬의 목표 단가 이하인지 확인 후 대응하세요."
+                f"이미 지수가 많이 오른 구간이므로 리로드 시뮬의 목표 단가 이하인지 확인 후 대응하세요."
             )
         else:
             buy_msg = (
                 f"코스피({k_rate:+.2f}%) 구간에서 {nq_txt} {nq_word}과 "
-                f"코스피 외국인 순매수({f_txt})가 동반됐습니다. 재매수 시뮬의 목표 단가 이하인지 확인 후 분할 재매수를 검토하세요."
+                f"코스피 외국인 순매수({f_txt})가 동반됐습니다. 리로드 시뮬의 목표 단가 이하인지 확인 후 분할 리로드를 검토하세요."
             )
         base_resp.update({
             'active': True,
             'mode': 'rebuy_opp',
             'level': 'opportunity',
-            'badge': '🟢 재매수 검토',
+            'badge': '🟢 리로드 검토',
             'show_rebuy_btn': True,
-            'title': f'🟢 재매수 검토 (나스닥 {nq_word} + 외인 순매수)',
+            'title': f'🟢 리로드 검토 (나스닥 {nq_word} + 외인 순매수)',
             'message': buy_msg,
         })
         return base_resp
@@ -3267,12 +3269,88 @@ def evaluate_stop_loss(base_price, current_price, sl_ratio, market_ret, weight):
         'is_stop': stock_ret <= threshold,
     }
 
-def save_holding_high_cache():
+def _reload_holding_high_cache_if_needed():
+    """[김정음] 멀티 워커 환경에서 다른 워커가 갱신한 holding_high_cache.json을 자동 동기화"""
+    global holding_high_cache, _holding_high_cache_mtime
     try:
-        with open(holding_high_cache_file, 'w', encoding='utf-8') as f:
+        if os.path.exists(holding_high_cache_file):
+            mt = os.path.getmtime(holding_high_cache_file)
+            if mt > _holding_high_cache_mtime:
+                with open(holding_high_cache_file, 'r', encoding='utf-8') as f:
+                    holding_high_cache = json.load(f)
+                _holding_high_cache_mtime = mt
+    except Exception as e:
+        print(f"[손절] holding_high_cache 리로드 실패: {e}")
+
+def save_holding_high_cache():
+    global _holding_high_cache_mtime
+    try:
+        tmp_path = f"{holding_high_cache_file}.{os.getpid()}.tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(holding_high_cache, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, holding_high_cache_file)
+        _holding_high_cache_mtime = os.path.getmtime(holding_high_cache_file)
     except Exception as e:
         print(f"[손절] holding_high_cache 저장 실패: {e}")
+
+def clear_holding_high(code):
+    """[김선화] 전량 매도·삭제 시 최고가 캐시 정리"""
+    _reload_holding_high_cache_if_needed()
+    if code in holding_high_cache:
+        holding_high_cache.pop(code, None)
+        save_holding_high_cache()
+
+def adjust_holding_high_on_buy(code, old_qty, old_avg_price, buy_qty, buy_price, added_at=''):
+    """[김선화/김도희] 리로드·추가매수 시 수량 가중평균으로 기준 최고가(holding_high)와 기준 시장지수(high_kospi) 보정.
+    - 소량 추가매수: 기존 고점 대부분 유지(물타기 손절 무력화 방지)
+    - 대량 리로드: 신규 진입 비중만큼 기준가·지수를 현실화(리로드 직후 손절 오경보 방지)
+    - 전량 신규/재진입(old_qty<=0): 새 매수가·현재 지수로 초기화"""
+    if not code or buy_qty <= 0 or buy_price <= 0:
+        return
+    try:
+        _reload_holding_high_cache_if_needed()
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        stock_market = get_stock_market(code)
+        m_data = get_market_daily(stock_market, pages=2)
+        cur_idx = m_data[0]['index'] if m_data else 0.0
+
+        if old_qty <= 0:
+            holding_high_cache[code] = {
+                'high': round(buy_price),
+                'high_date': today_str,
+                'high_kospi': cur_idx,
+                'date': today_str,
+                'weighted': False,
+            }
+            save_holding_high_cache()
+            return
+
+        cached = holding_high_cache.get(code)
+        if not cached or (cached.get('high') or 0) <= 0:
+            cached = get_holding_high(code, added_at, buy_price, old_avg_price, m_data)
+
+        old_high = float(cached.get('high') or old_avg_price or buy_price)
+        old_kospi = float(cached.get('high_kospi') or 0)
+        if old_kospi <= 0 and cached.get('high_date'):
+            old_kospi = get_market_index_at_date(stock_market, cached.get('high_date'), m_data)
+
+        total_qty = old_qty + buy_qty
+        new_high = round((old_high * old_qty + buy_price * buy_qty) / total_qty)
+        if old_kospi > 0 and cur_idx > 0:
+            new_kospi = round((old_kospi * old_qty + cur_idx * buy_qty) / total_qty, 2)
+        else:
+            new_kospi = cur_idx or old_kospi
+
+        holding_high_cache[code] = {
+            'high': new_high,
+            'high_date': today_str,
+            'high_kospi': new_kospi,
+            'date': today_str,
+            'weighted': True,
+        }
+        save_holding_high_cache()
+    except Exception as e:
+        print(f"[손절] {code} 매수 시 최고가 가중 보정 실패: {e}")
 
 def get_market_index_at_date(market, target_date, market_data=None):
     """[김선화] 특정 일자(target_date) 또는 그 직전 거래일의 시장 지수를 반환합니다."""
@@ -3290,6 +3368,7 @@ def get_market_index_at_date(market, target_date, market_data=None):
 def get_holding_high(code, added_at, current_price, purchase_price, kospi_data=None):
     """[김선화] 보유 시점(added_at) 이후의 최고 종가와 해당 시점 시장 지수(KOSPI/KOSDAQ)를 계산하거나 캐시에서 가져옵니다."""
     global holding_high_cache
+    _reload_holding_high_cache_if_needed()
 
     today_str = datetime.now().strftime('%Y-%m-%d')
     stock_market = get_stock_market(code)
@@ -3308,11 +3387,13 @@ def get_holding_high(code, added_at, current_price, purchase_price, kospi_data=N
         max_price = cached.get('high', 0)
         max_date = cached.get('high_date', '')
         high_kospi = cached.get('high_kospi', 0)
+        is_weighted = bool(cached.get('weighted', False))
 
         if current_price > max_price:
             max_price = current_price
             max_date = today_str
             high_kospi = kospi_current
+            is_weighted = False
         elif high_kospi <= 0 and max_date:
             high_kospi = get_market_index_at_date(stock_market, max_date, m_data)
 
@@ -3320,7 +3401,8 @@ def get_holding_high(code, added_at, current_price, purchase_price, kospi_data=N
             'high': max_price,
             'high_date': max_date,
             'high_kospi': high_kospi,
-            'date': today_str
+            'date': today_str,
+            'weighted': is_weighted,
         }
         save_holding_high_cache()
         return holding_high_cache[code]
@@ -3422,7 +3504,7 @@ def calculate_stop_loss_status(stock, current_price, daily_prices, market_data, 
     # [김선화] 최고가를 경신했던 종목(holding_high > purchase_price)은 트레일링 스탑 기준만 평가하고,
     # 그렇지 않은 종목은 취득가 기준을 평가하여 화면 표기 손절선과 1:1 일치 보장
     high_info = get_holding_high(stock['code'], stock.get('added_at', ''), current_price, purchase_price, market_data)
-    if high_info and high_info.get('high', 0) > purchase_price:
+    if high_info and (high_info.get('high', 0) > purchase_price or high_info.get('weighted')):
         max_price = high_info['high']
         high_kospi = high_info.get('high_kospi', 0)
         cur_idx = market_current if market_current else (market_data[0]['index'] if market_data else 0)
@@ -3451,7 +3533,7 @@ def get_my_stocks_status():
         audit_data = load_financial_health()
         
         # 보유 종목 + 관심 종목 통합 조회
-        cursor.execute("SELECT code, name, purchase_price, quantity, stop_loss_ratio, added_at, type, target_buy_price FROM tr_my_stocks")
+        cursor.execute("SELECT code, name, purchase_price, quantity, stop_loss_ratio, added_at, type, target_buy_price, today_buy_date, today_buy_qty, today_buy_price FROM tr_my_stocks")
         all_rows = [dict(row) for row in cursor.fetchall()]
         portfolio_stocks = [s for s in all_rows if s.get('type') == 'portfolio']
         watchlist_stocks = [s for s in all_rows if s.get('type') == 'watchlist']
@@ -3473,24 +3555,12 @@ def get_my_stocks_status():
             profit = (price - purchase_price) * qty if purchase_price > 0 else 0
             profit_rate = ((price - purchase_price) / purchase_price * 100) if purchase_price > 0 else 0
             
-            # [김선화] 당일 변동 계산 (오늘 신규 매입한 종목인 경우 매수 단가 대비로 계산)
+            # [김선화/김정음] 당일 손익 정밀 계산 (신규 매수·당일 리로드/추가매수 수량은 실제 매수가 대비, 기존 수량은 전일종가 대비)
             today_str = datetime.now().strftime('%Y-%m-%d')
             prev_price = detail.get('prev_price', 0)
-            is_today_buy = False
-            if stock.get('added_at'):
-                try:
-                    added_date = stock['added_at'][:10]
-                    if added_date == today_str:
-                        is_today_buy = True
-                except Exception:
-                    pass
-            
-            if is_today_buy:
-                change = price - purchase_price
-                change_rate = (change / purchase_price * 100) if purchase_price > 0 else 0.0
-            else:
-                change = price - prev_price if prev_price > 0 else 0
-                change_rate = (change / prev_price * 100) if prev_price > 0 else 0.0
+            pnl_info = calc_stock_daily_pnl(stock, price, prev_price, today_str=today_str)
+            change = pnl_info['market_change']
+            change_rate = pnl_info['market_change_rate']
             
             # 손절 상태 진단 (보유 종목만)
             sl_diagnosis = {'signal': 'KEEP', 'reasons': []}
@@ -3512,6 +3582,8 @@ def get_my_stocks_status():
                 'profit_rate': round(profit_rate, 2),
                 'change': change,
                 'change_rate': round(change_rate, 2),
+                'today_profit': pnl_info['today_profit'],
+                'today_profit_rate': pnl_info['today_profit_rate'],
                 'market_cap': detail.get('market_cap', 'N/A'),
                 'opinion': detail.get('opinion', 'N/A'),
                 'target_price': detail.get('target_price', 0),
@@ -3554,13 +3626,76 @@ def get_my_stocks_status():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+def calc_stock_daily_pnl(stock, current_price, prev_close, market_change=None, market_change_rate=None, today_str=None):
+    """[김정음/권보성] 당일 보유 손익 정밀 계산 공통 헬퍼.
+    - 기존 보유 수량(prev_qty): 전일 종가 대비 (current_price - prev_close)
+    - 당일 신규 매수·리로드·추가매수 수량(today_buy_qty): 실제 당일 매수가 대비 (current_price - today_buy_price)
+    - 종목 시장 등락(market_change / market_change_rate)과 내 당일 손익(today_profit / today_profit_rate)을 명확히 분리한다."""
+    if today_str is None:
+        today_str = datetime.now().strftime('%Y-%m-%d')
+    current_price = float(current_price or 0)
+    prev_close = float(prev_close or 0)
+    qty = int(stock.get('quantity') or 0)
+    purchase_price = float(stock.get('purchase_price') or 0)
+
+    m_chg = (current_price - prev_close) if (market_change is None and prev_close > 0) else float(market_change or 0)
+    m_rate = round((m_chg / prev_close * 100), 2) if (market_change_rate is None and prev_close > 0) else round(float(market_change_rate or 0), 2)
+
+    if stock.get('type', 'portfolio') != 'portfolio' or qty <= 0 or current_price <= 0:
+        return {
+            'today_profit': 0, 'today_profit_rate': m_rate,
+            'market_change': round(m_chg), 'market_change_rate': m_rate,
+            'prev_qty': 0, 'prev_pnl': 0,
+            'today_buy_qty': 0, 'today_buy_price': 0, 'today_buy_pnl': 0,
+        }
+
+    tb_date = str(stock.get('today_buy_date') or '')[:10]
+    tb_qty_raw = int(stock.get('today_buy_qty') or 0)
+    tb_price_raw = float(stock.get('today_buy_price') or 0)
+    added_date = str(stock.get('added_at') or '')[:10]
+
+    if tb_date == today_str and tb_qty_raw > 0 and tb_price_raw > 0:
+        tb_qty = min(tb_qty_raw, qty)
+        tb_price = tb_price_raw
+    elif added_date == today_str and purchase_price > 0:
+        tb_qty = qty
+        tb_price = purchase_price
+    else:
+        tb_qty = 0
+        tb_price = 0.0
+
+    prev_qty = qty - tb_qty
+    prev_pnl = m_chg * prev_qty
+    tb_pnl = (current_price - tb_price) * tb_qty if tb_qty > 0 else 0.0
+    today_profit = round(prev_pnl + tb_pnl)
+
+    if tb_qty > 0:
+        denom = prev_close * prev_qty + tb_price * tb_qty
+        today_profit_rate = round((today_profit / denom) * 100, 2) if denom > 0 else m_rate
+    else:
+        today_profit_rate = m_rate
+
+    return {
+        'today_profit': today_profit,
+        'today_profit_rate': today_profit_rate,
+        'market_change': round(m_chg),
+        'market_change_rate': m_rate,
+        'prev_qty': prev_qty,
+        'prev_pnl': round(prev_pnl),
+        'today_buy_qty': tb_qty,
+        'today_buy_price': round(tb_price),
+        'today_buy_pnl': round(tb_pnl),
+    }
+
+
 def _upsert_portfolio_buy(cursor, code, name, price, qty, owner='나', stop_loss_ratio=0, target_buy_price=0):
     """[김정음] 포트폴리오 매수 반영 공통 헬퍼.
-    이미 보유 중(type='portfolio', 수량>0)이면 가중평균 평단으로 수량을 합산하고(추가 매수),
-    미보유/관심종목/수량 0이면 신규 등록(upsert)한다. 반환: (merged, new_qty, new_avg)"""
+    이미 보유 중(type='portfolio', 수량>0)이면 가중평균 평단으로 수량을 합산하고(추가 매수/리로드),
+    당일 매수 수량·매수가(today_buy_*)도 함께 기록해 당일 손익 왜곡을 방지한다. 반환: (merged, new_qty, new_avg)"""
     price = round(float(price or 0))
     qty = int(qty or 0)
-    cursor.execute("SELECT purchase_price, quantity, type, stop_loss_ratio, owner, target_buy_price FROM tr_my_stocks WHERE code = ?", (code,))
+    today_str = datetime.now().strftime('%Y-%m-%d')
+    cursor.execute("SELECT added_at, purchase_price, quantity, type, stop_loss_ratio, owner, target_buy_price, today_buy_date, today_buy_qty, today_buy_price FROM tr_my_stocks WHERE code = ?", (code,))
     row = cursor.fetchone()
     existing = dict(row) if row else None
 
@@ -3569,32 +3704,46 @@ def _upsert_portfolio_buy(cursor, code, name, price, qty, owner='나', stop_loss
         old_price = float(existing['purchase_price'] or 0)
         new_qty = old_qty + qty
         new_avg = round((old_price * old_qty + price * qty) / new_qty)
+        if str(existing.get('today_buy_date') or '')[:10] == today_str and int(existing.get('today_buy_qty') or 0) > 0:
+            old_tb_q = int(existing['today_buy_qty'])
+            old_tb_p = float(existing.get('today_buy_price') or 0)
+            new_tb_qty = old_tb_q + qty
+            new_tb_price = round((old_tb_p * old_tb_q + price * qty) / new_tb_qty)
+        else:
+            new_tb_qty = qty
+            new_tb_price = price
         # 손절비율·목표가는 새 값이 있을 때만 갱신, 소유자·최초 편입일(added_at)은 유지
         new_sl = stop_loss_ratio if stop_loss_ratio else (existing.get('stop_loss_ratio') or 0)
         new_tbp = target_buy_price if target_buy_price else (existing.get('target_buy_price') or 0)
         cursor.execute(
-            "UPDATE tr_my_stocks SET name = ?, purchase_price = ?, quantity = ?, stop_loss_ratio = ?, target_buy_price = ? WHERE code = ?",
-            (name or code, new_avg, new_qty, new_sl, new_tbp, code))
+            "UPDATE tr_my_stocks SET name = ?, purchase_price = ?, quantity = ?, stop_loss_ratio = ?, target_buy_price = ?, today_buy_date = ?, today_buy_qty = ?, today_buy_price = ? WHERE code = ?",
+            (name or code, new_avg, new_qty, new_sl, new_tbp, today_str, new_tb_qty, new_tb_price, code))
+        adjust_holding_high_on_buy(code, old_qty, old_price, qty, price, added_at=str(existing.get('added_at') or ''))
         return True, new_qty, new_avg
 
     _sql = ("""
-        INSERT INTO tr_my_stocks (code, name, added_at, purchase_price, quantity, stop_loss_ratio, owner, type, target_buy_price)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'portfolio', ?)
+        INSERT INTO tr_my_stocks (code, name, added_at, purchase_price, quantity, stop_loss_ratio, owner, type, target_buy_price, today_buy_date, today_buy_qty, today_buy_price)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'portfolio', ?, ?, ?, ?)
         ON CONFLICT (code) DO UPDATE SET
             name=EXCLUDED.name, added_at=EXCLUDED.added_at,
             purchase_price=EXCLUDED.purchase_price, quantity=EXCLUDED.quantity,
             stop_loss_ratio=EXCLUDED.stop_loss_ratio, owner=EXCLUDED.owner,
-            type='portfolio', target_buy_price=EXCLUDED.target_buy_price
+            type='portfolio', target_buy_price=EXCLUDED.target_buy_price,
+            today_buy_date=EXCLUDED.today_buy_date, today_buy_qty=EXCLUDED.today_buy_qty,
+            today_buy_price=EXCLUDED.today_buy_price
     """ if _IS_POSTGRES else """
-        INSERT INTO tr_my_stocks (code, name, added_at, purchase_price, quantity, stop_loss_ratio, owner, type, target_buy_price)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'portfolio', ?)
+        INSERT INTO tr_my_stocks (code, name, added_at, purchase_price, quantity, stop_loss_ratio, owner, type, target_buy_price, today_buy_date, today_buy_qty, today_buy_price)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'portfolio', ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             name=VALUES(name), added_at=VALUES(added_at),
             purchase_price=VALUES(purchase_price), quantity=VALUES(quantity),
             stop_loss_ratio=VALUES(stop_loss_ratio), owner=VALUES(owner),
-            type='portfolio', target_buy_price=VALUES(target_buy_price)
+            type='portfolio', target_buy_price=VALUES(target_buy_price),
+            today_buy_date=VALUES(today_buy_date), today_buy_qty=VALUES(today_buy_qty),
+            today_buy_price=VALUES(today_buy_price)
     """)
-    cursor.execute(_sql, (code, name, datetime.now().isoformat(), price, qty, stop_loss_ratio, owner, target_buy_price))
+    cursor.execute(_sql, (code, name, datetime.now().isoformat(), price, qty, stop_loss_ratio, owner, target_buy_price, today_str, qty, price))
+    adjust_holding_high_on_buy(code, 0, 0, qty, price)
     return False, qty, price
 
 @app.route('/api/my_stocks', methods=['POST'])
@@ -3632,7 +3781,9 @@ def get_rebuy_simulation():
         db = get_db()
         cursor = db.cursor()
         cursor.execute("""
-            SELECT id, code, name, owner, sell_price, sell_qty, purchase_price, profit, sell_date
+            SELECT id, code, name, owner, sell_price, sell_qty, purchase_price, profit, sell_date,
+                   COALESCE(rebuy_bought_qty, 0) AS rebuy_bought_qty,
+                   COALESCE(rebuy_used_amount, 0) AS rebuy_used_amount
             FROM tr_sell_history
             WHERE rebuy_status IS NULL OR rebuy_status = 'open'
             ORDER BY sell_date ASC, id ASC
@@ -3643,12 +3794,15 @@ def get_rebuy_simulation():
             g = groups.setdefault(r['code'], {
                 'code': r['code'], 'name': r['name'], 'owner': r.get('owner') or '나',
                 'sell_ids': [], 'sell_count': 0, 'sold_qty': 0, 'gross_proceeds': 0.0,
+                'reloaded_qty': 0, 'reloaded_amount': 0.0,
                 'realized_profit': 0.0, 'first_sell_date': r['sell_date'], 'last_sell_date': r['sell_date'],
             })
             g['sell_ids'].append(r['id'])
             g['sell_count'] += 1
             g['sold_qty'] += int(r['sell_qty'] or 0)
             g['gross_proceeds'] += float(r['sell_price'] or 0) * int(r['sell_qty'] or 0)
+            g['reloaded_qty'] += int(r.get('rebuy_bought_qty') or 0)
+            g['reloaded_amount'] += float(r.get('rebuy_used_amount') or 0)
             g['realized_profit'] += float(r['profit'] or 0)
             g['last_sell_date'] = r['sell_date']
 
@@ -3668,6 +3822,9 @@ def get_rebuy_simulation():
             sold_qty = g['sold_qty']
             gross = g['gross_proceeds']
             net = gross * (1 - sell_cost_rate / 100.0)
+            reloaded_qty = int(g['reloaded_qty'] or 0)
+            reloaded_amt = float(g['reloaded_amount'] or 0)
+            remaining = max(0.0, net - reloaded_amt)
             avg_sell_price = gross / sold_qty if sold_qty else 0
             cur = prices.get(code)
             hold = holdings.get(code)
@@ -3677,8 +3834,11 @@ def get_rebuy_simulation():
                 **g,
                 'gross_proceeds': round(gross),
                 'net_proceeds': round(net),
+                'reloaded_qty': reloaded_qty,
+                'reloaded_amount': round(reloaded_amt),
+                'remaining_proceeds': round(remaining),
                 'avg_sell_price': round(avg_sell_price),
-                # 이 가격 이하로 재매수하면 매도 수량 이상을 되살 수 있음 (비용 반영)
+                # 이 가격 이하로 리로드하면 매도 수량 이상을 되살 수 있음 (비용 반영)
                 'breakeven_price': round(avg_sell_price * (1 - sell_cost_rate / 100.0) / (1 + buy_fee_rate / 100.0)),
                 'current_price': cur,
                 'held_qty': held_qty,
@@ -3688,11 +3848,11 @@ def get_rebuy_simulation():
             }
             if cur and cur > 0:
                 unit_cost = cur * (1 + buy_fee_rate / 100.0)
-                rebuy_qty = int(net // unit_cost)
-                leftover = net - rebuy_qty * unit_cost
+                rebuy_qty = int(remaining // unit_cost)
+                leftover = remaining - rebuy_qty * unit_cost
                 item.update({
                     'rebuy_qty': rebuy_qty,
-                    'qty_diff': rebuy_qty - sold_qty,
+                    'qty_diff': (reloaded_qty + rebuy_qty) - sold_qty,
                     'leftover_cash': round(leftover),
                     'change_vs_sell_pct': round((cur - avg_sell_price) / avg_sell_price * 100, 2) if avg_sell_price else None,
                 })
@@ -3717,10 +3877,12 @@ def rebuy_my_stock(code_val):
         buy_price = float(data.get('buy_price', 0) or 0)
         buy_qty = int(data.get('buy_qty', 0) or 0)
         sell_ids = [int(i) for i in (data.get('sell_ids') or [])]
+        close_rebuy = bool(data.get('close_rebuy', True))
+        buy_fee_rate = max(float(data.get('buy_fee_rate', 0) or 0), 0)
         if buy_price <= 0 or buy_qty <= 0:
             return jsonify({'success': False, 'message': '매수가와 수량을 올바르게 입력해주세요.'}), 400
         if not sell_ids:
-            return jsonify({'success': False, 'message': '재매수 대상 매도 내역이 없습니다.'}), 400
+            return jsonify({'success': False, 'message': '리로드 대상 매도 내역이 없습니다.'}), 400
 
         db = get_db()
         cursor = db.cursor()
@@ -3737,17 +3899,30 @@ def rebuy_my_stock(code_val):
         owner = rows[0].get('owner') or '나'
         merged, new_qty, new_avg = _upsert_portfolio_buy(cursor, code_val, name, buy_price, buy_qty, owner)
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        cursor.execute(f"UPDATE tr_sell_history SET rebuy_status = 'rebought', rebuy_closed_at = ? WHERE id IN ({ph})",
-                       [now] + sell_ids)
+        # [김정음] 분할 리로드 지원: 사용 금액·수량을 최신 대기 매도 건에 누적 기록
+        spent_amount = round(buy_price * buy_qty * (1 + buy_fee_rate / 100.0))
+        latest_sell_id = max(sell_ids)
+        cursor.execute("""
+            UPDATE tr_sell_history
+            SET rebuy_bought_qty = COALESCE(rebuy_bought_qty, 0) + ?,
+                rebuy_used_amount = COALESCE(rebuy_used_amount, 0) + ?
+            WHERE id = ?
+        """, (buy_qty, spent_amount, latest_sell_id))
+        if close_rebuy:
+            cursor.execute(f"UPDATE tr_sell_history SET rebuy_status = 'rebought', rebuy_closed_at = ? WHERE id IN ({ph})",
+                           [now] + sell_ids)
+            msg = f"{name} {buy_qty:,}주 리로드 완료 | 보유 {new_qty:,}주 / 평단 {new_avg:,.0f}원"
+        else:
+            msg = f"{name} {buy_qty:,}주 분할 리로드 기록 (잔여 회수금 유지) | 보유 {new_qty:,}주 / 평단 {new_avg:,.0f}원"
         db.commit()
         return jsonify({'success': True, 'quantity': new_qty, 'purchase_price': new_avg,
-                        'message': f"{name} {buy_qty:,}주 재매수 완료 | 보유 {new_qty:,}주 / 평단 {new_avg:,.0f}원"})
+                        'closed': close_rebuy, 'message': msg})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 
 @app.route('/api/my_stocks/<code_val>/rebuy_dismiss', methods=['POST'])
 def dismiss_rebuy(code_val):
-    """[김정음] 재매수 시뮬레이션 대상에서 제외 (재매수 의사 없음). body: {sell_ids:[...]}"""
+    """[김정음] 리로드 시뮬레이션 대상에서 제외 또는 분할 리로드 조기 완료 처리. body: {sell_ids:[...]}"""
     try:
         data = request.get_json() or {}
         sell_ids = [int(i) for i in (data.get('sell_ids') or [])]
@@ -3756,13 +3931,22 @@ def dismiss_rebuy(code_val):
         db = get_db()
         cursor = db.cursor()
         ph = ','.join(['?'] * len(sell_ids))
+        cursor.execute(f"""
+            SELECT COALESCE(SUM(rebuy_bought_qty), 0) AS total_reloaded
+            FROM tr_sell_history
+            WHERE code = ? AND id IN ({ph}) AND (rebuy_status IS NULL OR rebuy_status = 'open')
+        """, [code_val] + sell_ids)
+        row = cursor.fetchone()
+        already_reloaded = int((dict(row)['total_reloaded'] if row else 0) or 0)
+        new_status = 'rebought' if already_reloaded > 0 else 'dismissed'
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         cursor.execute(f"""
-            UPDATE tr_sell_history SET rebuy_status = 'dismissed', rebuy_closed_at = ?
+            UPDATE tr_sell_history SET rebuy_status = ?, rebuy_closed_at = ?
             WHERE code = ? AND id IN ({ph}) AND (rebuy_status IS NULL OR rebuy_status = 'open')
-        """, [now, code_val] + sell_ids)
+        """, [new_status, now, code_val] + sell_ids)
         db.commit()
-        return jsonify({'success': True, 'message': '재매수 시뮬레이션 대상에서 제외했습니다.'})
+        msg = '분할 리로드를 완료 처리했습니다.' if already_reloaded > 0 else '리로드 시뮬레이션 대상에서 제외했습니다.'
+        return jsonify({'success': True, 'message': msg})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
 
@@ -3773,6 +3957,7 @@ def delete_my_stock(code_val):
         cursor = db.cursor()
         cursor.execute("DELETE FROM tr_my_stocks WHERE code = ?", (code_val,))
         db.commit()
+        clear_holding_high(code_val)
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -3789,7 +3974,7 @@ def sell_my_stock(code_val):
 
         db = get_db()
         cursor = db.cursor()
-        cursor.execute("SELECT code, name, purchase_price, quantity, owner FROM tr_my_stocks WHERE code = ?", (code_val,))
+        cursor.execute("SELECT code, name, purchase_price, quantity, owner, today_buy_date, today_buy_qty FROM tr_my_stocks WHERE code = ?", (code_val,))
         row = cursor.fetchone()
         if not row:
             return jsonify({'success': False, 'message': '보유 종목을 찾을 수 없습니다.'}), 404
@@ -3814,9 +3999,16 @@ def sell_my_stock(code_val):
         new_qty = current_qty - sell_qty
         if new_qty <= 0:
             cursor.execute("DELETE FROM tr_my_stocks WHERE code = ?", (code_val,))
+            clear_holding_high(code_val)
             fully_sold = True
         else:
-            cursor.execute("UPDATE tr_my_stocks SET quantity = ? WHERE code = ?", (new_qty, code_val))
+            # 당일 매수 후 같은 날 일부 매도 시, 기존 보유분 우선 차감(선입선출) 후 잔여 수량 상한으로 today_buy_qty 정리
+            tb_date = str(stock.get('today_buy_date') or '')[:10]
+            tb_qty = int(stock.get('today_buy_qty') or 0)
+            if tb_date == sell_date and tb_qty > new_qty:
+                cursor.execute("UPDATE tr_my_stocks SET quantity = ?, today_buy_qty = ? WHERE code = ?", (new_qty, new_qty, code_val))
+            else:
+                cursor.execute("UPDATE tr_my_stocks SET quantity = ? WHERE code = ?", (new_qty, code_val))
             fully_sold = False
 
         db.commit()
@@ -4453,8 +4645,8 @@ def get_realtime_prices():
         db = get_db()
         cursor = db.cursor()
 
-        # [김선화] 효율적 실시간 모니터링을 위해 손절 설정치, 소유주, 추가일자 조회
-        cursor.execute("SELECT code, name, purchase_price, quantity, stop_loss_ratio, owner, added_at, type, target_buy_price FROM tr_my_stocks")
+        # [김선화] 효율적 실시간 모니터링을 위해 손절 설정치, 소유주, 추가일자, 당일 매수 이력 조회
+        cursor.execute("SELECT code, name, purchase_price, quantity, stop_loss_ratio, owner, added_at, type, target_buy_price, today_buy_date, today_buy_qty, today_buy_price FROM tr_my_stocks")
         all_stocks = [dict(s) for s in cursor.fetchall()]
         if not all_stocks:
             return jsonify([])
@@ -4482,30 +4674,23 @@ def get_realtime_prices():
                 profit = 0
                 is_stop_loss = False
                 holding_high = 0
+                holding_high_weighted = False
                 effective_stop_loss_price = 0
                 original_stop_loss_price = 0
                 kospi_drop_pct = 0
                 kospi_weight_pct = 0
                 stock_market = 'KOSPI'
 
-                # [김정음] 당일 손익(change) 계산 기준가 결정: 매수 당일은 전일종가가 아닌
-                # 실제 매입 체결가(purchase_price) 대비로 계산해야 함 (/api/my_stocks/status,
-                # 히스토리 스냅샷 저장 로직과 동일 기준으로 통일)
+                # [김정음/권보성] 종목 시장 등락(change/change_rate)과 내 당일 손익(today_profit/today_profit_rate)을 분리 산출
+                # 신규 매수·당일 리로드/추가매수 수량은 실제 매수가 대비, 기존 보유 수량은 전일 종가 대비로 합산
                 today_str = datetime.now().strftime('%Y-%m-%d')
-                is_today_buy = False
-                if stock.get('added_at'):
-                    try:
-                        if stock['added_at'][:10] == today_str:
-                            is_today_buy = True
-                    except Exception:
-                        pass
-
-                if is_today_buy and purchase_price > 0:
-                    day_change = current_price - purchase_price
-                    day_change_rate = round((day_change / purchase_price) * 100, 2)
-                else:
-                    day_change = price_info['change']
-                    day_change_rate = price_info['change_rate']
+                pnl_info = calc_stock_daily_pnl(
+                    stock, current_price, price_info['prev_close'],
+                    market_change=price_info['change'], market_change_rate=price_info['change_rate'],
+                    today_str=today_str
+                )
+                day_change = pnl_info['market_change']
+                day_change_rate = pnl_info['market_change_rate']
 
                 if stock['type'] == 'portfolio' and purchase_price > 0:
                     profit_rate = round(((current_price - purchase_price) / purchase_price) * 100, 2)
@@ -4516,6 +4701,7 @@ def get_realtime_prices():
                     kospi_data = market_daily.get(stock_market, [])
                     high_info = get_holding_high(stock['code'], stock['added_at'], current_price, purchase_price, kospi_data)
                     holding_high = high_info['high']
+                    holding_high_weighted = bool(high_info.get('weighted', False))
 
                     if stop_loss_ratio > 0 and holding_high > 0:
                         sl_ratio = stop_loss_ratio / 100
@@ -4540,7 +4726,7 @@ def get_realtime_prices():
 
                         # [김선화] 최고가를 경신했던 종목(holding_high > purchase_price)은 트레일링 스탑 기준을 유효 손절선으로 적용하고,
                         # 고점을 넘지 못한 종목은 취득가 기준을 적용하여 화면 표기 손절가와 STOP-LOSS 뱃지를 1:1 완벽 일치 보장
-                        if holding_high > purchase_price and ev_high:
+                        if (holding_high > purchase_price or holding_high_weighted) and ev_high:
                             effective_stop_loss_price = ev_high['trigger_price']
                             kospi_drop_pct = round((ev_high['market_ret'] or 0) * 100, 2)
                             is_stop_loss = bool(ev_high['is_stop'])
@@ -4559,6 +4745,7 @@ def get_realtime_prices():
                     'price': current_price,
                     'prev_close': price_info['prev_close'],
                     'holding_high': holding_high,
+                    'holding_high_weighted': holding_high_weighted,
                     'original_stop_loss_price': original_stop_loss_price,
                     'effective_stop_loss_price': effective_stop_loss_price,
                     'kospi_drop_pct': kospi_drop_pct,
@@ -4566,6 +4753,13 @@ def get_realtime_prices():
                     'market': stock_market,
                     'change': day_change,
                     'change_rate': day_change_rate,
+                    'today_profit': pnl_info['today_profit'],
+                    'today_profit_rate': pnl_info['today_profit_rate'],
+                    'prev_qty': pnl_info['prev_qty'],
+                    'prev_pnl': pnl_info['prev_pnl'],
+                    'today_buy_qty': pnl_info['today_buy_qty'],
+                    'today_buy_price': pnl_info['today_buy_price'],
+                    'today_buy_pnl': pnl_info['today_buy_pnl'],
                     'purchase_price': purchase_price,
                     'quantity': quantity,
                     'profit_rate': profit_rate,
@@ -5634,7 +5828,7 @@ def auto_snapshot_scheduler():
                     try:
                         conn = _new_db_conn()
                         cursor = conn.cursor()
-                        cursor.execute("SELECT code, name, purchase_price, quantity, owner, added_at FROM tr_my_stocks WHERE type = 'portfolio'")
+                        cursor.execute("SELECT code, name, purchase_price, quantity, owner, added_at, today_buy_date, today_buy_qty, today_buy_price FROM tr_my_stocks WHERE type = 'portfolio'")
                         stocks = [dict(row) for row in cursor.fetchall()]
                         
                         if stocks:
@@ -5651,25 +5845,9 @@ def auto_snapshot_scheduler():
                                 quantity = stock['quantity']
                                 purchase_price = stock['purchase_price']
 
-                                # [김선화] 매수 당일인 경우 전일 종가가 아닌 매수 단가 대비로 당일 수익 계산
-                                is_today_buy = False
-                                if stock.get('added_at'):
-                                    try:
-                                        added_date = stock['added_at'][:10]
-                                        if added_date == today:
-                                            is_today_buy = True
-                                    except Exception:
-                                        pass
-
-                                if is_today_buy:
-                                    change = current_price - purchase_price
-                                    change_rate = round((change / purchase_price * 100), 2) if purchase_price > 0 else 0.0
-                                    day_profit = change * quantity
-                                else:
-                                    change = current_price - prev_price if prev_price > 0 else 0
-                                    change_rate = round((change / prev_price * 100), 2) if prev_price > 0 else 0.0
-                                    day_profit = change * quantity
-                                    
+                                pnl_info = calc_stock_daily_pnl(stock, current_price, prev_price, today_str=today)
+                                day_profit = pnl_info['today_profit']
+                                change_rate = pnl_info['today_profit_rate']
                                 cumulative_profit = (current_price - purchase_price) * quantity if purchase_price > 0 else 0
 
                                 cursor.execute("SELECT id FROM tr_stock_daily_history WHERE date = ? AND code = ?", (today, stock['code']))

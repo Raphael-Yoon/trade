@@ -767,14 +767,14 @@
         .rebuy-card .row { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); margin-top: 6px; }
         .rebuy-card .row b { color: var(--text-main); font-weight: 700; }
     </style>
-    <button id="rebuyDrawerToggle" onclick="toggleRebuyDrawer()" title="매도 자금 재매수 시뮬레이션">♻️ 재매수 시뮬 <span class="badge" id="rebuyDrawerBadge" style="display:none;">0</span></button>
+    <button id="rebuyDrawerToggle" onclick="toggleRebuyDrawer()" title="매도 자금 리로드 시뮬레이션">♻️ 리로드 시뮬 <span class="badge" id="rebuyDrawerBadge" style="display:none;">0</span></button>
     <aside id="rebuyDrawer" aria-hidden="true">
         <div style="padding: 20px 20px 14px; border-bottom: 1px solid rgba(255,255,255,0.08);">
             <div style="display: flex; justify-content: space-between; align-items: center;">
-                <h4 style="margin: 0; font-size: 18px; color: var(--text-main); font-family: 'Outfit', sans-serif;">♻️ 매도 자금 재매수 시뮬레이션</h4>
+                <h4 style="margin: 0; font-size: 18px; color: var(--text-main); font-family: 'Outfit', sans-serif;">♻️ 매도 자금 리로드 시뮬레이션</h4>
                 <span class="close-modal" onclick="toggleRebuyDrawer(false)" style="cursor: pointer;">&times;</span>
             </div>
-            <div style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">일부 매도한 내역을 입력하면, 회수금으로 재매수가에 몇 주를 다시 살 수 있는지와 보유 변화를 계산합니다. (종목별 합산)</div>
+            <div style="font-size: 12px; color: var(--text-muted); margin-top: 6px;">일부 매도한 내역을 입력하면, 회수금으로 리로드 단가에 몇 주를 다시 살 수 있는지와 보유 변화를 계산합니다. (종목별 합산)</div>
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); margin-top: 12px;">
                 <label title="증권거래세 0.20% + KB 비대면 유관기관 제비용 0.004%">매도 비용
                     <input type="number" id="rebuySellCostRate" value="0.204" min="0" step="0.001" onchange="onRebuyFeeChange()"
@@ -815,7 +815,7 @@
     <div id="rebuyModal" class="modal">
         <div class="modal-content" style="max-width: 460px; width: 95%;">
             <div class="modal-header">
-                <h2 style="font-size: 20px;">♻️ 재매수 실행</h2>
+                <h2 style="font-size: 20px;">♻️ 리로드 실행</h2>
                 <span class="close-modal" onclick="closeRebuyModal()">&times;</span>
             </div>
             <div class="modal-body" style="padding: 28px;">
@@ -840,15 +840,20 @@
                     </div>
                 </div>
                 <div id="rebuyPreviewArea" style="margin-top: 20px; padding: 16px; border-radius: 14px; background: var(--radio-bg); border: 1px solid var(--radio-border);">
-                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px; font-weight: 600;">재매수 후 예상</div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px; font-weight: 600;">리로드 후 예상</div>
                     <div id="rebuyPreviewMain" style="font-size: 18px; font-weight: 900; font-family: 'Outfit', sans-serif;">-</div>
                     <div id="rebuyPreviewSub" style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">-</div>
                 </div>
-                <div style="font-size: 11px; color: var(--text-muted); margin-top: 12px;">※ 실제 주문은 증권사에서 하신 뒤, 체결가와 수량을 입력해 기록하세요. 실행하면 이 종목의 대기 매도 건이 '재매수 완료'로 처리됩니다.</div>
+                <label style="display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; color: var(--text-main); cursor: pointer; user-select: none;">
+                    <input type="checkbox" id="rebuyCloseCheck" checked onchange="_rebuyCloseManual = true; updateRebuyCloseBtnLabel();"
+                        style="width: 16px; height: 16px; accent-color: #10b981; cursor: pointer;">
+                    <span>이번 기록으로 리로드 완료 처리</span>
+                </label>
+                <div style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">※ 실제 주문은 증권사에서 하신 뒤 체결가·수량을 기록하세요. 체크 해제 시 잔여 회수금이 유지되어 2차 분할 리로드가 가능합니다.</div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="modal-btn-cancel" style="height: auto; padding: 12px 24px; font-size: 15px; flex: none; width: auto;" onclick="closeRebuyModal()">취소</button>
-                <button type="button" id="rebuyConfirmBtn" class="btn" style="height: auto; padding: 12px 24px; font-size: 15px; background: linear-gradient(135deg, #10b981, #059669); border: none; font-weight: 800; box-shadow: none;" onclick="confirmRebuy()">♻️ 재매수 기록</button>
+                <button type="button" id="rebuyConfirmBtn" class="btn" style="height: auto; padding: 12px 24px; font-size: 15px; background: linear-gradient(135deg, #10b981, #059669); border: none; font-weight: 800; box-shadow: none;" onclick="confirmRebuy()">♻️ 리로드 기록</button>
             </div>
         </div>
     </div>
@@ -3606,7 +3611,7 @@
                             if (alertBox) {
                                 if (divAlert.active && levelStyle) {
                                     const rebuyBtnHtml = divAlert.show_rebuy_btn
-                                        ? `<button onclick="toggleRebuyDrawer(true)" style="padding:7px 14px; border-radius:10px; background:${levelStyle.btnBg}; border:1px solid ${levelStyle.btnBd}; color:${levelStyle.btnC}; font-size:12px; font-weight:800; cursor:pointer; white-space:nowrap;">♻️ 재매수 시뮬 열기</button>`
+                                        ? `<button onclick="toggleRebuyDrawer(true)" style="padding:7px 14px; border-radius:10px; background:${levelStyle.btnBg}; border:1px solid ${levelStyle.btnBd}; color:${levelStyle.btnC}; font-size:12px; font-weight:800; cursor:pointer; white-space:nowrap;">♻️ 리로드 시뮬 열기</button>`
                                         : '';
                                     alertBox.style.display = 'block';
                                     alertBox.innerHTML = `
@@ -3922,9 +3927,27 @@
                         const profitColor = profitRate > 0 ? '#ef4444' : (profitRate < 0 ? '#3b82f6' : 'var(--text-muted)');
                         const profitSign = profitRate > 0 ? '+' : '';
 
-                        // [김선화] 당일 손익 계산
-                        const todayProfit = (stock.change || 0) * (stock.quantity || 0);
+                        // [김선화/김정음] 당일 손익 계산 (신규 매수·당일 리로드/추가매수는 실제 매수가 대비, 기존 보유분은 전일 종가 대비)
+                        const todayProfit = (stock.today_profit !== undefined && stock.today_profit !== null)
+                            ? stock.today_profit
+                            : ((stock.change || 0) * (stock.quantity || 0));
+                        const todayProfitRate = (stock.today_profit_rate !== undefined && stock.today_profit_rate !== null)
+                            ? stock.today_profit_rate
+                            : (stock.change_rate || 0);
                         const todayProfitColor = todayProfit > 0 ? '#ef4444' : (todayProfit < 0 ? '#3b82f6' : 'var(--text-muted)');
+                        let todayProfitTip = '';
+                        let todayBuyBadge = '';
+                        if ((stock.today_buy_qty || 0) > 0) {
+                            const tbSign = (stock.today_buy_pnl || 0) > 0 ? '+' : '';
+                            const prevSign = (stock.prev_pnl || 0) > 0 ? '+' : '';
+                            if ((stock.prev_qty || 0) > 0) {
+                                todayProfitTip = `당일 리로드/추가매수 반영\n· 기존 ${stock.prev_qty.toLocaleString()}주 (전일종가 대비): ${prevSign}${(stock.prev_pnl || 0).toLocaleString()}원\n· 오늘 ${stock.today_buy_qty.toLocaleString()}주 @ ${(stock.today_buy_price || 0).toLocaleString()}원: ${tbSign}${(stock.today_buy_pnl || 0).toLocaleString()}원`;
+                                todayBuyBadge = ` <span style="font-size:9px; padding:1px 5px; border-radius:4px; background:rgba(56,189,248,0.16); color:#7dd3fc; border:1px solid rgba(56,189,248,0.3); font-weight:700;">리로드</span>`;
+                            } else {
+                                todayProfitTip = `당일 신규 매수 반영\n· 오늘 ${stock.today_buy_qty.toLocaleString()}주 @ ${(stock.today_buy_price || 0).toLocaleString()}원: ${tbSign}${(stock.today_buy_pnl || 0).toLocaleString()}원`;
+                                todayBuyBadge = ` <span style="font-size:9px; padding:1px 5px; border-radius:4px; background:rgba(16,185,129,0.16); color:#6ee7b7; border:1px solid rgba(16,185,129,0.3); font-weight:700;">당일매수</span>`;
+                            }
+                        }
 
                         // [김정음] 당일 수급현황(외국인/기관 순매수, 주식수 기준)
                         const investor = stock.investor || {};
@@ -3989,8 +4012,8 @@
                                     <span class="sl-tooltip-wrap">
                                         <span style="color:#f87171; white-space:nowrap; cursor:pointer;">손절 ${stock.effective_stop_loss_price.toLocaleString()}</span>
                                         <div class="sl-tooltip">
-                                            <div style="font-size:12px; font-weight:700; color:#e2e8f0; margin-bottom:6px;">손절가 계산</div>
-                                            <div><span class="sl-label">최고가</span>&nbsp;&nbsp;${stock.holding_high.toLocaleString()}원</div>
+                                            <div style="font-size:12px; font-weight:700; color:#e2e8f0; margin-bottom:6px;">손절가 계산${stock.holding_high_weighted ? ' <span style="font-size:10px; color:#38bdf8; font-weight:600;">(리로드 가중)</span>' : ''}</div>
+                                            <div><span class="sl-label">${stock.holding_high_weighted ? '기준 최고가' : '최고가'}</span>&nbsp;&nbsp;${stock.holding_high.toLocaleString()}원</div>
                                             <div><span class="sl-label">손절비율</span>&nbsp;&nbsp;-${stock.stop_loss_ratio}%</div>
                                             <div style="border-top:1px solid rgba(255,255,255,0.08); margin-top:5px; padding-top:5px;">
                                                 <span class="sl-label">기본 손절가</span>&nbsp;&nbsp;<span style="color:#94a3b8;">${stock.holding_high.toLocaleString()} × (1 − ${stock.stop_loss_ratio}%)</span>
@@ -4029,10 +4052,10 @@
                                         ${fmtProfit(profit, `${profitSign}${profitRate}`)}
                                     </div>
                                 </div>
-                                <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 4px;">
-                                    <div style="font-size: 11px; color: var(--text-muted); font-weight: 600;">당일 수익</div>
+                                <div style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 4px;" title="${todayProfitTip.replace(/"/g, '&quot;')}">
+                                    <div style="font-size: 11px; color: var(--text-muted); font-weight: 600;">당일 수익${todayBuyBadge}</div>
                                     <div style="font-size: 14px; font-weight: 900; color: ${todayProfitColor}; font-family: 'Outfit', sans-serif;">
-                                        ${fmtProfit(todayProfit, `${stock.change_rate > 0 ? '+' : ''}${stock.change_rate}`)}
+                                        ${fmtProfit(todayProfit, `${todayProfitRate > 0 ? '+' : ''}${todayProfitRate}`)}
                                     </div>
                                 </div>
                             </div>` : `
@@ -5481,7 +5504,7 @@
                     badge.textContent = rebuySimItems.length;
                     badge.style.display = rebuySimItems.length ? 'inline-block' : 'none';
                     if (rebuySimItems.length === 0) {
-                        list.innerHTML = '<p style="color: var(--text-muted); font-size: 14px; text-align: center; margin: 0;">재매수 대기 중인 매도 내역이 없습니다.</p>';
+                        list.innerHTML = '<p style="color: var(--text-muted); font-size: 14px; text-align: center; margin: 0;">리로드 대기 중인 매도 내역이 없습니다.</p>';
                         return;
                     }
                     list.innerHTML = rebuySimItems.map((it, idx) => {
@@ -5493,18 +5516,25 @@
                         const defaultTargetQty = _rebuyTargetQtyInputs[it.code] !== undefined
                             ? _rebuyTargetQtyInputs[it.code]
                             : String((it.sold_qty || 0) + 1);
+                        const reloadedQty = Number(it.reloaded_qty || 0);
+                        const reloadedAmt = Number(it.reloaded_amount || 0);
+                        const availCash = Number(it.remaining_proceeds ?? it.net_proceeds ?? 0);
+                        const reloadedRowHtml = reloadedQty > 0
+                            ? `<div class="row"><span>기 리로드</span><b style="color:#38bdf8;">${reloadedQty.toLocaleString()}주 (${_won(reloadedAmt)}) · 잔여 ${_won(availCash)}</b></div>`
+                            : '';
                         return `<div class="rebuy-card">
                             <div style="margin-bottom:8px;">
                                 <div style="font-weight:800; color:white; font-size:15px;">${escapeHtml(it.name || it.code)}</div>
                                 <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escapeHtml(it.code)} · ${escapeHtml(it.owner)} · 매도 ${it.sell_count}건 (${period})</div>
                             </div>
                             <div class="row"><span>매도</span><b>${it.sold_qty.toLocaleString()}주 @ ${_won(it.avg_sell_price)}</b></div>
+                            ${reloadedRowHtml}
                             <div class="row"><span>현재가</span><b>${hasPrice ? _won(it.current_price) + chgStr : '<span style="color:#f59e0b;">조회 실패</span>'}</b></div>
-                            <div class="row" style="align-items:center;"><span>재매수가 <span style="font-size:10px;">(손익분기 ${_won(it.breakeven_price)})</span></span>
+                            <div class="row" style="align-items:center;"><span>리로드가 <span style="font-size:10px;">(손익분기 ${_won(it.breakeven_price)})</span></span>
                                 <span><input type="text" id="rb-price-${idx}" value="${_rebuyPriceInputs[it.code] || (hasPrice ? formatNumber(Math.round(it.current_price)) : '')}" placeholder="가격 입력"
                                     oninput="this.value=formatNumber(this.value); _rebuyPriceInputs['${escapeHtml(it.code)}']=this.value; recalcRebuyCard(${idx})"
                                     style="width:105px; padding:5px 8px; border-radius:8px; background:rgba(255,255,255,0.06); border:1px solid rgba(16,185,129,0.4); color:white; text-align:right; font-weight:700;"> 원</span></div>
-                            <div class="row"><span>재매수 가능</span><b id="rb-qty-${idx}" style="color:white;">-</b></div>
+                            <div class="row"><span>${reloadedQty > 0 ? '추가 리로드' : '리로드 가능'}</span><b id="rb-qty-${idx}" style="color:white;">-</b></div>
                             <div style="margin-top:10px; padding-top:10px; border-top:1px dashed rgba(255,255,255,0.1);">
                                 <div class="row" style="align-items:center; margin-top:0;">
                                     <span>목표 수량</span>
@@ -5516,9 +5546,9 @@
                             </div>
                             <div style="display:flex; gap:8px; margin-top:12px;">
                                 <button onclick="openRebuyModal(${idx})"
-                                    style="flex:1; padding:8px; border-radius:8px; background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.3); color:#10b981; font-weight:700; cursor:pointer;">♻️ 재매수 기록</button>
-                                <button onclick="dismissRebuy(${idx})" title="시뮬레이션 대상에서 제외"
-                                    style="padding:8px 14px; border-radius:8px; background:none; border:1px solid rgba(255,255,255,0.1); color:var(--text-muted); cursor:pointer;">제외</button>
+                                    style="flex:1; padding:8px; border-radius:8px; background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.3); color:#10b981; font-weight:700; cursor:pointer;">♻️ 리로드 기록</button>
+                                <button onclick="dismissRebuy(${idx})" title="${reloadedQty > 0 ? '현재 분할 리로드 완료 처리' : '시뮬레이션 대상에서 제외'}"
+                                    style="padding:8px 14px; border-radius:8px; background:none; border:1px solid rgba(255,255,255,0.1); color:var(--text-muted); cursor:pointer;">${reloadedQty > 0 ? '완료' : '제외'}</button>
                             </div>
                         </div>`;
                     }).join('');
@@ -5536,14 +5566,16 @@
         function calcRebuy(it, price) {
             const buyFee = parseFloat(document.getElementById('rebuyBuyFeeRate').value) || 0;
             if (!(price > 0)) return null;
+            const avail = Number(it.remaining_proceeds ?? it.net_proceeds ?? 0);
+            const reloadedQty = Number(it.reloaded_qty || 0);
             const unit = price * (1 + buyFee / 100);
-            const qty = Math.floor(it.net_proceeds / unit);
-            const leftover = it.net_proceeds - qty * unit;
+            const qty = Math.floor(avail / unit);
+            const totalQty = reloadedQty + qty;
+            const leftover = avail - qty * unit;
             const mergedQty = it.held_qty + qty;
             const mergedAvg = mergedQty > 0 ? Math.round((it.held_avg_price * it.held_qty + price * qty) / mergedQty) : 0;
-            // 매도하지 않고 그대로 보유했을 때 대비 평가금 차이 = (재매수 수량 - 매도 수량) × 재매수가 + 잔액
-            const effect = (qty - it.sold_qty) * price + leftover;
-            return { qty, diff: qty - it.sold_qty, leftover, mergedQty, mergedAvg, effect };
+            const effect = (totalQty - it.sold_qty) * price + leftover;
+            return { qty, totalQty, reloadedQty, diff: totalQty - it.sold_qty, leftover, mergedQty, mergedAvg, effect };
         }
 
         function recalcRebuyCard(idx) {
@@ -5559,7 +5591,10 @@
             }
             const diffColor = r.diff > 0 ? '#10b981' : r.diff < 0 ? '#ef4444' : 'var(--text-muted)';
             const diffBadge = `<span style="color:${diffColor}; font-weight:700;">(${r.diff > 0 ? '+' : ''}${r.diff.toLocaleString()}주)</span>`;
-            qtyEl.innerHTML = `${r.qty.toLocaleString()}주 ${diffBadge} <span style="font-weight:400; color:var(--text-muted);">· 잔액 ${_won(r.leftover)}</span>`;
+            const qtyText = r.reloadedQty > 0
+                ? `${r.qty.toLocaleString()}주 <span style="font-weight:500; color:var(--text-muted);">→ 총 ${r.totalQty.toLocaleString()}주</span>`
+                : `${r.qty.toLocaleString()}주`;
+            qtyEl.innerHTML = `${qtyText} ${diffBadge} <span style="font-weight:400; color:var(--text-muted);">· 잔액 ${_won(r.leftover)}</span>`;
         }
 
         function recalcRebuyTargetPrice(idx) {
@@ -5571,8 +5606,15 @@
                 outEl.innerHTML = '-';
                 return;
             }
+            const reloadedQty = Number(it.reloaded_qty || 0);
+            const neededQty = targetQty - reloadedQty;
+            if (neededQty <= 0) {
+                outEl.innerHTML = `<span style="color:#10b981; font-weight:700;">✅ 이미 달성 (기 ${reloadedQty.toLocaleString()}주)</span>`;
+                return;
+            }
+            const avail = Number(it.remaining_proceeds ?? it.net_proceeds ?? 0);
             const buyFee = parseFloat(document.getElementById('rebuyBuyFeeRate').value) || 0;
-            const maxPrice = Math.floor(it.net_proceeds / (targetQty * (1 + buyFee / 100)));
+            const maxPrice = Math.floor(avail / (neededQty * (1 + buyFee / 100)));
             if (maxPrice <= 0) {
                 outEl.innerHTML = '<span style="color:#ef4444;">불가 (회수금 부족)</span>';
                 return;
@@ -5586,7 +5628,7 @@
                     cmpHtml = ` <span style="color:#38bdf8; font-weight:600;">(현재가 대비 ${diffPct.toFixed(1)}%)</span>`;
                 }
             }
-            outEl.innerHTML = `<span onclick="applyRebuyTargetPrice(${idx}, ${maxPrice})" title="클릭 시 위 재매수가에 적용" style="color:#38bdf8; cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px;">${maxPrice.toLocaleString()}원 이하</span>${cmpHtml}`;
+            outEl.innerHTML = `<span onclick="applyRebuyTargetPrice(${idx}, ${maxPrice})" title="클릭 시 위 리로드가에 적용" style="color:#38bdf8; cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px;">${maxPrice.toLocaleString()}원 이하</span>${cmpHtml}`;
         }
 
         // [김정음] 패널 상단 매도 입력 — 보유 종목 목록 로드 및 실제 매도 기록
@@ -5693,13 +5735,25 @@
             loadRebuySim();
         });
 
+        let _rebuyCloseManual = false;
+        function updateRebuyCloseBtnLabel() {
+            const btn = document.getElementById('rebuyConfirmBtn');
+            const chk = document.getElementById('rebuyCloseCheck');
+            if (!btn || !chk) return;
+            btn.textContent = chk.checked ? '♻️ 리로드 완료 기록' : '♻️ 분할 리로드 기록';
+        }
+
         function openRebuyModal(idx) {
             const it = rebuySimItems[idx];
             if (!it) return;
             _rebuyTarget = it;
+            _rebuyCloseManual = false;
+            const avail = Number(it.remaining_proceeds ?? it.net_proceeds ?? 0);
+            const reloadedQty = Number(it.reloaded_qty || 0);
             document.getElementById('rebuyModalStockName').textContent = it.name || it.code;
-            document.getElementById('rebuyModalInfo').textContent =
-                `회수금 ${_won(it.net_proceeds)} · 매도 ${it.sold_qty.toLocaleString()}주 · 현재 보유 ${it.held_qty.toLocaleString()}주`;
+            document.getElementById('rebuyModalInfo').textContent = reloadedQty > 0
+                ? `잔여 회수금 ${_won(avail)} (기 리로드 ${reloadedQty.toLocaleString()}주) · 매도 ${it.sold_qty.toLocaleString()}주 · 현재 보유 ${it.held_qty.toLocaleString()}주`
+                : `회수금 ${_won(avail)} · 매도 ${it.sold_qty.toLocaleString()}주 · 현재 보유 ${it.held_qty.toLocaleString()}주`;
             const cardPrice = parseFloat(unformatNumber(document.getElementById(`rb-price-${idx}`)?.value || '')) || it.current_price || 0;
             const r = calcRebuy(it, cardPrice);
             document.getElementById('rebuyPriceInput').value = cardPrice ? formatNumber(Math.round(cardPrice)) : '';
@@ -5717,7 +5771,8 @@
             if (!_rebuyTarget) return;
             const price = parseFloat(unformatNumber(document.getElementById('rebuyPriceInput').value)) || 0;
             const buyFee = parseFloat(document.getElementById('rebuyBuyFeeRate').value) || 0;
-            if (price > 0) document.getElementById('rebuyQtyInput').value = Math.floor(_rebuyTarget.net_proceeds / (price * (1 + buyFee / 100)));
+            const avail = Number(_rebuyTarget.remaining_proceeds ?? _rebuyTarget.net_proceeds ?? 0);
+            if (price > 0) document.getElementById('rebuyQtyInput').value = Math.floor(avail / (price * (1 + buyFee / 100)));
             updateRebuyPreview();
         }
 
@@ -5729,14 +5784,27 @@
             const main = document.getElementById('rebuyPreviewMain');
             const sub = document.getElementById('rebuyPreviewSub');
             if (price <= 0 || qty <= 0) { main.textContent = '-'; sub.textContent = '매수가와 수량을 입력하세요.'; return; }
-            const diff = qty - it.sold_qty;
+            const avail = Number(it.remaining_proceeds ?? it.net_proceeds ?? 0);
+            const reloadedQty = Number(it.reloaded_qty || 0);
+            const buyFee = parseFloat(document.getElementById('rebuyBuyFeeRate').value) || 0;
+            const unitCost = price * (1 + buyFee / 100);
+            const diff = (reloadedQty + qty) - it.sold_qty;
             const totalQty = it.held_qty + qty;
             const avg = Math.round((it.held_avg_price * it.held_qty + price * qty) / totalQty);
             const cost = price * qty;
             const color = diff > 0 ? '#10b981' : diff < 0 ? '#ef4444' : 'var(--text-main)';
             main.innerHTML = `보유 ${totalQty.toLocaleString()}주 / 평단 ${_won(avg)} <span style="color:${color}; font-size:14px;">(매도 대비 ${diff > 0 ? '+' : ''}${diff.toLocaleString()}주)</span>`;
-            const remain = it.net_proceeds - cost;
-            sub.innerHTML = `매수금 ${_won(cost)} · 회수금 대비 ${remain >= 0 ? '잔액 ' + _won(remain) : '<span style="color:#f59e0b;">추가 투입 ' + _won(-remain) + '</span>'}`;
+            const remain = avail - (cost * (1 + buyFee / 100));
+            const moreQty = remain >= unitCost ? Math.floor(remain / unitCost) : 0;
+            const remainTxt = remain >= 0
+                ? `잔여 ${_won(remain)}${moreQty > 0 ? ` (약 ${moreQty.toLocaleString()}주 추가 가능)` : ''}`
+                : `<span style="color:#f59e0b;">추가 투입 ${_won(-remain)}</span>`;
+            sub.innerHTML = `매수금 ${_won(cost)} · ${remainTxt}`;
+            if (!_rebuyCloseManual) {
+                const chk = document.getElementById('rebuyCloseCheck');
+                if (chk) chk.checked = (remain < unitCost);
+            }
+            updateRebuyCloseBtnLabel();
         }
 
         function confirmRebuy() {
@@ -5746,13 +5814,15 @@
             const qty = parseInt(document.getElementById('rebuyQtyInput').value) || 0;
             if (price <= 0) { showToast('매수가를 입력해주세요.', 'error'); return; }
             if (qty <= 0) { showToast('매수 수량을 입력해주세요.', 'error'); return; }
+            const closeRebuy = document.getElementById('rebuyCloseCheck')?.checked ?? true;
+            const buyFee = parseFloat(document.getElementById('rebuyBuyFeeRate').value) || 0;
             const btn = document.getElementById('rebuyConfirmBtn');
             btn.disabled = true;
             btn.textContent = '처리 중...';
             fetch(`/api/my_stocks/${it.code}/rebuy`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ buy_price: price, buy_qty: qty, sell_ids: it.sell_ids })
+                body: JSON.stringify({ buy_price: price, buy_qty: qty, sell_ids: it.sell_ids, close_rebuy: closeRebuy, buy_fee_rate: buyFee })
             })
             .then(r => r.json())
             .then(data => {
@@ -5760,18 +5830,23 @@
                     closeRebuyModal();
                     showToast(data.message, 'success');
                     loadMyStocks();
+                    loadRebuySim();
                 } else {
                     showToast(data.message, 'error');
                 }
             })
-            .catch(err => showToast('재매수 처리 실패: ' + err, 'error'))
-            .finally(() => { btn.disabled = false; btn.textContent = '♻️ 재매수 기록'; });
+            .catch(err => showToast('리로드 처리 실패: ' + err, 'error'))
+            .finally(() => { btn.disabled = false; updateRebuyCloseBtnLabel(); });
         }
 
         function dismissRebuy(idx) {
             const it = rebuySimItems[idx];
             if (!it) return;
-            if (!confirm(`${it.name || it.code}의 매도 ${it.sell_count}건을 재매수 시뮬레이션에서 제외할까요?`)) return;
+            const reloadedQty = Number(it.reloaded_qty || 0);
+            const promptMsg = reloadedQty > 0
+                ? `${it.name || it.code}의 분할 리로드(기 ${reloadedQty.toLocaleString()}주)를 여기서 완료 처리할까요?`
+                : `${it.name || it.code}의 매도 ${it.sell_count}건을 리로드 시뮬레이션에서 제외할까요?`;
+            if (!confirm(promptMsg)) return;
             fetch(`/api/my_stocks/${it.code}/rebuy_dismiss`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
